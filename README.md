@@ -69,7 +69,7 @@ loading the module and creating the mountpoint.
 
 When a create would exceed `max_files`, or growth would exceed `size`, the
 caller tries to make room on that mount. It checks abandoned stages first,
-then idle published files in order of final close. Page requests skip empty
+then idle published files in eviction order (below). Page requests skip empty
 files. Each pass checks at most its initial candidate count and retries
 the reservation after each candidate. After directory lock contention,
 a caller holding no parent lock can request one 50–100 µs sleep and one
@@ -83,6 +83,23 @@ references and contended directory locks can prevent eviction. If the
 scan cannot free enough, the request returns ENOSPC. A failed fill can
 still evict other objects. Directory limits never trigger file eviction.
 Truncating a builder or destroying an inode releases its reservation.
+
+### Eviction order
+
+Quota and memory-pressure eviction share one order: least recently
+released, with one second chance for files reopened since they were
+published or last passed over. An open of a published file sets a
+referenced bit. When eviction reaches a referenced file, it clears the bit
+and moves the file to the back instead of evicting it. This is the scheme
+the kernel uses for its dentry and inode caches.
+
+Files written once and never read again therefore go before files still in
+use. On a 64-file mount, 16 files reread after every run of 64 new files
+all survive; under plain release order they were evicted every time
+(`tests/scan.py`). A second chance is not a pin: a run of more than about
+twice the mount's other capacity evicts reread files too. Each candidate
+pick passes over at most 64 referenced files. Eviction is whole-file and
+ignores size.
 
 ### Memory headroom
 
@@ -103,10 +120,25 @@ reclaim then cannot evict evictfs files, and a cgroup that fills with them
 reaches its OOM killer. Quota-driven eviction at the mount's `size` or `max_files`
 limits still uses the mount-wide LRU, regardless of cgroup.
 
-The shrinker reports and frees memory in pages, not objects. Reclaim sizes
-each request from that count, and each scan stops once it has freed the
-requested pages. The count uses the mean idle size per mount, so sparse
-objects overstate it. Freed pages are reported as reclaim progress.
+The shrinker reports and frees memory in pages, not objects. The count uses
+the mean idle size per mount, so sparse objects overstate it. Freed pages
+are reported as reclaim progress.
+
+Under global pressure, direct reclaim frees until a zone of the node is back
+above its high watermark, so allocating tasks stall briefly. kswapd frees
+up to a 32nd of the idle data per pass. Every reclaim pass scans the file
+LRU before shrinkers, and when the rest of memory is anonymous or
+unevictable, that LRU is mostly program text. Stopping kswapd at the
+watermark woke it again within milliseconds, and each wake evicted more
+text: clients stalled 10–30 ms on major faults while idle files stayed
+cached. The extra headroom spaces wakes out.
+
+evictfs also registers an OOM notifier. The allocator's retry check counts
+only free and LRU pages, and with MGLRU a direct reclaimer can stop after
+taking 32 LRU pages from an unrelated cgroup, never reaching the shrinker.
+Before the OOM killer picks a victim, evictfs evicts idle files until the
+node is above its high watermark again, up to a 32nd of the idle data, and
+the allocation retries. Memory-cgroup OOM does not use this path.
 
 Linux 6.12 does not credit shrinker progress to memory-cgroup reclaim.
 When a cgroup has nothing else reclaimable, such as tmpfs, ramfs or
@@ -168,6 +200,9 @@ Each evictfs mount reports a separate snapshot.
 - `quota_evictions` is the subset removed to make room for a reservation.
   `quota_failures` counts file and page reservations that returned ENOSPC.
   `reaped` counts abandoned stages removed by any cleanup path.
+- `oom_evictions` counts files evicted from the OOM notifier. Any increase
+  means the OOM killer was about to run while idle files were cached.
+- `second_chances` counts referenced files passed over by eviction.
 
 ## Test coverage
 

@@ -23,7 +23,7 @@
 struct cache_stats {
 	u64 files, bytes, idle_bytes;
 	u64 hits, misses, scans, evictions, evicted_bytes;
-	u64 quota_evictions, quota_failures, reaped, oom_evictions;
+	u64 quota_evictions, quota_failures, reaped, oom_evictions, second_chances;
 };
 
 struct cache {
@@ -59,6 +59,7 @@ struct object {
 	struct pid *creator; /* named builder only */
 	struct list_head attrs; /* c->lock protects bounded user metadata */
 	unsigned int opens;
+	bool referenced; /* opened since its last second chance; c->lock */
 	atomic_t build_error; /* first failure, shared by all open descriptions */
 	u64 size, pages;
 	enum { BUILDING, PUBLISHED, EVICTED } state;
@@ -98,6 +99,7 @@ static int cache_open(struct inode *inode, struct file *file)
 	else {
 		if (obj->state == PUBLISHED) {
 			c->stats.hits++;
+			obj->referenced = true;
 			if (!obj->opens)
 				cache_activate(c, obj);
 		}
@@ -719,16 +721,41 @@ enum reclaim_result { CACHE_SKIPPED, CACHE_REMOVED, CACHE_BUSY };
 enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT, OOM_NOTIFY };
 
 /*
- * c->lock nests outside the list_lru lock. Rotate one candidate while both
+ * Eviction order is least recently released, with one second chance for
+ * objects opened again since they were published or last passed over, like
+ * the dentry and inode caches. A run of files that are written once and
+ * never reopened then evicts other such files before it reaches the ones
+ * still in use. Each pick passes over at most CACHE_PASSES referenced
+ * objects, clearing their bits, to bound the time spent under the locks.
+ */
+#define CACHE_PASSES 64
+
+/*
+ * c->lock nests outside the list_lru lock. Rotate candidates while both
  * locks are held. The caller pins the name before dropping c->lock. No
  * allocation, inode locking or eviction can happen in this callback.
  */
+struct cache_pick_state {
+	struct cache *c;
+	struct object *victim;
+	unsigned int passes;
+};
+
 static enum lru_status cache_pick(struct list_head *item, struct list_lru_one *list,
 				  spinlock_t *lock, void *arg)
 {
-	struct object **victim = arg;
+	struct cache_pick_state *st = arg;
+	struct object *obj = list_entry(item, struct object, pressure);
 
-	*victim = list_entry(item, struct object, pressure);
+	if (st->victim)
+		return LRU_STOP;
+	if (obj->referenced && st->passes < CACHE_PASSES) {
+		obj->referenced = false;
+		st->passes++;
+		st->c->stats.second_chances++;
+		return LRU_ROTATE;
+	}
+	st->victim = obj;
 	return LRU_ROTATE;
 }
 
@@ -753,17 +780,34 @@ static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
 
 	spin_lock(&c->lock);
 	if (sc) {
-		unsigned long budget = 1;
+		struct cache_pick_state st = { .c = c };
+		unsigned long budget = CACHE_PASSES + 2;
 
-		obj = NULL;
 		list_lru_walk_one(&c->pressure, sc->nid, sc->memcg,
-				  cache_pick, &obj, &budget);
+				  cache_pick, &st, &budget);
+		/*
+		 * A walk does not revisit what it rotated. If it reached the end
+		 * of a short list, everything left was passed over once and is
+		 * now eligible.
+		 */
+		if (!st.victim && st.passes && budget) {
+			budget = CACHE_PASSES + 2;
+			list_lru_walk_one(&c->pressure, sc->nid, sc->memcg,
+					  cache_pick, &st, &budget);
+		}
+		obj = st.victim;
 		if (obj)
 			staged = obj->state == BUILDING;
 	} else {
-		obj = list_first_entry_or_null(head, struct object, idle);
-		if (obj)
+		int passes = 0;
+
+		while ((obj = list_first_entry_or_null(head, struct object, idle))) {
 			list_move_tail(&obj->idle, head);
+			if (!obj->referenced || passes++ == CACHE_PASSES)
+				break;
+			obj->referenced = false;
+			c->stats.second_chances++;
+		}
 	}
 	if (!obj) {
 		spin_unlock(&c->lock);
@@ -1387,8 +1431,8 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 		   st.idle_bytes, st.hits, st.misses, st.scans, st.evictions,
 		   st.evicted_bytes);
 	seq_printf(seq, " dirs=%llu quota_evictions=%llu quota_failures=%llu reaped=%llu"
-		   " oom_evictions=%llu", dirs, st.quota_evictions, st.quota_failures,
-		   st.reaped, st.oom_evictions);
+		   " oom_evictions=%llu second_chances=%llu", dirs, st.quota_evictions,
+		   st.quota_failures, st.reaped, st.oom_evictions, st.second_chances);
 	return 0;
 }
 
