@@ -38,13 +38,15 @@ mount -t evictfs -o 'nodev,nosuid,noexec,size=128M,max_files=128,staging_suffix=
 
 ```nginx
 # In the http block
-proxy_cache_path /mnt/nginx-cache keys_zone=demo:1m use_temp_path=off;
+proxy_cache_path /mnt/nginx-cache levels=1:2 keys_zone=demo:1m use_temp_path=off;
 # In the proxied location
 proxy_cache demo;
 ```
 
-Use a flat directory without `levels`. Setting `use_temp_path=off` keeps
-the temporary files beside their eventual names. See the
+NGINX creates two levels of hash directories with this configuration.
+Omit `levels` for a flat cache. Both layouts work. The directories survive
+eviction. Setting `use_temp_path=off` keeps temporary files on the cache
+mount so publication is atomic. See the
 [NGINX proxy cache documentation](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_path).
 The suffix matches the dot and ten digits appended by the tested NGINX
 version. Quote it to prevent shell expansion.
@@ -72,15 +74,19 @@ version. Quote it to prevent shell expansion.
   After the process exits and references drain, a later create or memory
   reclaim can collect the abandoned file. Cleanup is lazy.
 - Use this mode only with clients that create unique temporary names,
-  rename within the same directory and tolerate a missing final object.
-  In-place rewrites of published data, subdirectories and publication
-  by a different worker are unsupported.
+  rename within the same mount and tolerate a missing final object.
+  Separate staging and destination directories work on the same mount.
+  A live temporary file keeps its directory nonempty even while hidden.
+  Unlink abandoned temporary names before removing their directories.
+  In-place rewrites and publication by a different process are unsupported.
 
 Run `make apps` to test stock DuckDB and NGINX in the dedicated ARM64 VM.
 The first run downloads the CLI, extensions and Debian NGINX package.
 The test runs the clients unprivileged against a loopback HTTP origin,
 checks origin GET counts across hits and forces guest-wide reclaim to
 verify a refill. It uses a separate cache mount for each application.
+The NGINX test checks both layouts and verifies the hash directory inode
+numbers before and after reclaim.
 
 ## Unnamed files for application code
 

@@ -15,7 +15,8 @@ Tested with Lima 2.3.0 and Debian Linux 6.12.115+deb13.1-cloud-arm64.
 make setup     # provision the guest and install matching Linux headers once
 make build     # build evictfs.ko in the guest
 make test      # build, load, mount, exercise, unmount and unload
-make pressure  # include a real memory pressure test
+make pressure  # include memory pressure across subtrees
+make apps      # run stock DuckDB cache_httpfs and NGINX in the guest
 make stress    # 30 seconds by default, or STRESS_SECONDS=300 make stress
 make benchmark # run paired tmpfs comparisons and the shared-pressure test
 make diagnostic # build and boot a separate kernel with KASAN and lockdep
@@ -29,19 +30,36 @@ idle 2 MiB files and grows an anonymous working set until Linux starts evicting
 objects. The exact number reclaimed varies. Only the diagnostic target builds a kernel.
 Run one target at a time. The regular targets use the same module and guest.
 
+## Directories and publication
+
+Create nested directories with `mkdir` on either mount type. They stay
+in place across cache misses and memory pressure. Remove empty directories
+with `rmdir` or move a subtree with `rename`. All directories share the
+mount's file LRU and limits. The shrinker skips busy parents and only
+removes individual idle files.
+
+The default mount publishes unnamed builders with `linkat`. Use
+`staging_suffix` for applications that write a named temporary file and
+publish it with `rename`. Source and destination can be in different
+directories of the same mount. Existing readers keep the old bytes across
+replacement. See [writing objects and configuring cache clients](WRITES.md).
+
 ## Capacity limits
 
 The limits are optional and default to unlimited. In the test guest, a mount
-can use `mount -t evictfs -o size=1G,max_files=131072 none /mnt/cache` after
+can use `mount -t evictfs -o size=1G,max_files=131072,max_dirs=8192 none /mnt/cache` after
 loading the module and creating the mountpoint.
 
 - `size` accepts bytes or binary K, M and G suffixes. The ceiling rounds down
   to whole pages. Each object's length rounds up to pages, including sparse
   holes, so writes via existing shared mappings cannot bypass the reservation.
   Metadata and pages held by external references fall outside this budget.
-- `max_files` counts both unnamed builders and published files. Both limits
-  apply independently per mount. Check remaining capacity with statvfs.
-- Requests exceeding either limit return ENOSPC. Hitting the ceiling does
+- `max_files` counts file inodes, including unnamed builders, staged files
+  and unlinked files still held open. Check remaining file and data capacity
+  with `statvfs` from any directory on the mount.
+- `max_dirs` limits the number of live directories below the root. Removed
+  directories still held open count until the last reference is released.
+- Requests exceeding a limit return ENOSPC. Hitting the ceiling does
   not trigger synchronous eviction. Existing readers keep their pins.
   Truncating a builder or destroying an inode releases its reservation.
 
@@ -61,8 +79,9 @@ Each evictfs mount reports a separate snapshot.
 - `hits` counts accepted reader opens of published files. `misses` counts
   ordinary failed LOOKUP_OPEN name lookups. These exclude metadata probes,
   O_PATH handles and creation requests for missing names.
-- `scans` counts shrinker passes that obtained the directory lock.
-  `evictions` and `evicted_bytes` count removals by the shrinker.
+- `dirs` counts live non-root directory inodes against the directory quota.
+- `scans` counts shrinker passes. `evictions` and `evicted_bytes` count
+  published files removed by the shrinker.
 
 ## Test coverage
 
@@ -78,7 +97,9 @@ The stress workload runs two publishers and four readers over the same 32
 names. A monitor checks directory listings and counters while another thread
 requests reclaim. Readers check the payload and inode identity across open and
 mmap. At the end, userspace operation counts must match filesystem statistics.
-A second mount cycles independently, followed by repeated module reloads.
+A second mount cycles independently, then races cross-directory publication
+and reads against moving a subtree, removing empty directories and reclaim.
+The suite finishes with repeated module reloads.
 
 The diagnostic target downloads Debian Linux 6.12 sources in the guest and
 builds a minimal ARM64 kernel with generic KASAN, lockdep and DEBUG_VM. It
@@ -89,7 +110,16 @@ The guest retains build artifacts and the log in `~/evictfs-debug/console.log`.
 
 ## Verification on ARM64
 
-On Debian Linux 6.12.115 the integration suite passed ten consecutive runs.
+With directory support, the 60-second stress test on Debian Linux
+6.12.115 completed 2,048,872 cross-directory publications, 2,969,429
+reads, 395,250 subtree moves and 136,190 directory removal cycles.
+The pressure test evicted 128 of 768 idle files across two subtrees.
+Both flat NGINX and `levels=1:2` returned MISS, HIT, MISS, HIT with
+reclaim between pairs. The separate diagnostic kernel passed three
+iterations with KASAN and lockdep enabled. These are bounded checks.
+
+Before directory support, the integration suite passed ten consecutive runs
+on Debian Linux 6.12.115.
 One 90-second run recorded 917,838 reader hits, 934,737 misses and 396,487
 evictions, matching the independent userspace totals. The pressure test
 evicted 128 of 768 idle objects while retaining an open file and the most
@@ -104,7 +134,7 @@ in the stress suite to catch regressions.
 
 ## Object lifetime
 
-1. Open the mount directory with O_TMPFILE | O_RDWR. Write the object or
+1. Open any directory on the mount with O_TMPFILE | O_RDWR. Write the object or
    ftruncate and populate a shared writable mapping. Close writable mappings.
 2. Publish with linkat using AT_EMPTY_PATH as in tests/cache.py. The caller
    decides when the bytes are complete. Sparse holes have normal zero semantics.
@@ -113,15 +143,17 @@ in the stress suite to catch regressions.
    write and truncate access. Duplicated descriptors and mappings delay the
    final file release.
 4. Final release puts the object on an idle list. A per-mount shrinker tries
-   to lock the directory, skips busy names, removes an idle name from lookup
-   and drops its reference. Linux frees the inode's page cache when references
+   to lock each candidate's parent and skips busy names. It removes an idle
+   name from lookup and drops its reference. Linux frees the data when references
    drain. File data lives in ram_aops folios with no second backing allocation.
 
 ## Scope and open questions
 
-This is a single directory for trusted VM experiments. There is no ordinary
-named creation, overwrite, manual unlink, or per-cgroup policy. Without
-limits, writers can exhaust RAM. The shrinker counts objects regardless of size. Pinned pages
+This is a cache for trusted VM experiments. Published files cannot be
+rewritten in place or moved individually. There are no symbolic links,
+additional hard links or per-cgroup policy. Only staging mounts allow
+explicit file removal and replacement. Without limits, writers can exhaust
+RAM. The shrinker counts objects regardless of size. Pinned pages
 can outlive removal, so an eviction count does not measure physical memory freed.
 Publication still needs a review of long-lived external page pins and DMA.
 The tests are bounded. Further work includes fault injection, KCSAN, longer
