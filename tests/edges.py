@@ -98,12 +98,19 @@ reclaim()
 assert stats()["files"] == 0
 print("PASS 5 GiB sparse object, 64-bit offsets, mapping beyond 4 GiB and logical accounting")
 
-# The VFS rejects lengths beyond s_maxbytes before evictfs sees them.
+# MAX_LFS_FILESIZE is the largest logical length. Unlimited mounts accept
+# it without memory. The VFS rejects I/O that would cross it.
+top = (1 << 63) - 1
 fd = build()
-expect(errno.EINVAL, os.ftruncate, fd, -1)
-expect(errno.EFBIG, os.ftruncate, fd, (1 << 63) - 1)
+os.ftruncate(fd, top)
+assert os.pread(fd, page, top - page) == bytes(page)
+expect(errno.EINVAL, os.pwrite, fd, b"xy", top - 1)
+publish(fd, "maximum")
 os.close(fd)
-print("PASS lengths beyond MAX_LFS_FILESIZE fail with EFBIG")
+assert stats()["bytes"] == top
+reclaim()
+assert stats()["files"] == 0
+print("PASS MAX_LFS_FILESIZE sparse object publishes, reads zeros and rejects overflowing writes")
 
 # A 1 GiB object: publish, verify through a mapping, evict and time it.
 size = gib
@@ -139,7 +146,14 @@ try:
     if not pid:
         try:
             (group / "cgroup.procs").write_text(str(os.getpid()))
-            fill("big", b"q" * (512 * mib))
+            # Write in small chunks so only page cache competes with the hog.
+            fd = build()
+            block = b"q" * (8 * mib)
+            for _ in range(64):
+                assert os.write(fd, block) == len(block)
+            publish(fd, "big")
+            os.close(fd)
+            del block
             before = stats()["evictions"]
             hog = bytearray(384 * mib)
             for i in range(0, len(hog), page):

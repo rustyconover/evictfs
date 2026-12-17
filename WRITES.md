@@ -146,6 +146,16 @@ shared writable mappings before calling `linkat()`. A live writable mapping
 can cause `EBUSY` on a healthy builder. Unmap it and retry publication.
 Published files reject further writes with `EPERM`.
 
+Publication also fails with `EBUSY` while any builder page is pinned for
+I/O. A pin taken through a writable mapping outlives `munmap()`. For
+example, an `O_DIRECT` read or asynchronous I/O into the mapping can still
+complete after the mapping is gone. Without this check, that late write
+would change a published object. Wait for all I/O into the builder's pages
+to complete, then retry. Linux already refuses long-term writable pins on
+builder mappings, such as io_uring fixed buffers and RDMA registrations, with
+`EFAULT`. A page shared by more than about a thousand references can also
+report a pin, which is rare for a private builder.
+
 ## Writing through a shared mapping
 
 For a cache server that wants to handle allocation failure as a syscall

@@ -25,6 +25,7 @@ make kcsan     # rebuild with KCSAN and lockdep instead of KASAN
 make x86       # cross-build and boot an x86-64 KASAN and lockdep kernel (no MEMCG)
 make dcache-control # boot the KCSAN kernel with a tmpfs-only workload, no module
 make soak      # three cgroups for 300 seconds, or SOAK_SECONDS=1800 make soak
+make edges     # page pins across publication and eviction, large and sparse objects
 make stop      # release guest RAM
 ```
 
@@ -262,10 +263,38 @@ This is a cache for trusted VM experiments. Published files cannot be
 rewritten in place or moved individually. There are no symbolic links,
 additional hard links or per-cgroup quotas. Only staging mounts allow
 explicit file removal and replacement. Without limits, writers can exhaust
-RAM. The shrinker counts objects regardless of size. Pinned pages
-can outlive removal, so an eviction count does not measure physical memory freed.
-Publication still needs a review of long-lived external page pins and DMA.
-The tests are bounded. Further work includes multi-day soaks, other kernels, broader fault injection and maximum object sizes. Filesystem freeze is unsupported.
+RAM. Filesystem freeze is unsupported.
+
+### Page pins and large objects
+
+`make edges` covers references that do not hold a file open:
+
+- **Writable pins across publication.** An `O_DIRECT` read pins builder
+  pages until the device completes, even after `munmap()`. Publication
+  checks every builder folio and returns `EBUSY` while one is pinned. The
+  test holds a read in flight for two seconds with dm-delay over a RAM disk.
+  Before this check, the late write changed a published object.
+- **Long-term pins.** Linux refuses io_uring fixed buffers on builder
+  mappings and on read-only published mappings with `EFAULT`. Private
+  writable mappings pin anonymous copies and leave the object unchanged.
+- **Read references after eviction.** `splice()` and `vmsplice()` keep
+  folio references in a pipe after the file is closed and evicted. The data
+  stays intact, but evictfs has already returned the quota. Memory held this
+  way is outside `size` and bounded by the pipe limits in
+  `/proc/sys/fs/pipe-*`. An eviction count therefore does not measure
+  physical memory freed.
+- **Large objects.** A 5 GiB sparse object reads and maps correctly beyond
+  4 GiB. A `MAX_LFS_FILESIZE` sparse object publishes on an unlimited mount
+  and the VFS rejects writes past it. A 1 GiB object verifies through a
+  mapping and is evicted. Memory-cgroup reclaim evicts a single 512 MiB
+  idle object to satisfy a 384 MiB allocation without an OOM kill.
+
+Byte counters are logical lengths. On a mount without `size=`, two
+maximum-length sparse objects bring `bytes` to 2^64-2 and a third would
+wrap it. Set `size=` to bound both memory and the counters.
+
+The tests are bounded. Further work includes multi-day soaks, other kernels,
+RDMA hardware and broader fault injection.
 
 ## Related work
 

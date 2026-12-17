@@ -526,6 +526,38 @@ static bool cache_temporary(struct cache *c, const char *name, size_t len)
 	return true;
 }
 
+/*
+ * Look for a GUP pin on any builder folio. A pin taken through a writable
+ * VMA survives munmap. An O_DIRECT read or other device write can then
+ * store into the folio after publication. Small folios report a pin once
+ * their refcount reaches GUP_PIN_COUNTING_BIAS, so heavy sharing can give
+ * a false positive. The caller then sees EBUSY and can retry.
+ */
+static bool cache_dma_pinned(struct address_space *mapping)
+{
+	XA_STATE(xas, &mapping->i_pages, 0);
+	struct folio *folio;
+	bool pinned = false;
+
+	rcu_read_lock();
+	xas_for_each(&xas, folio, ULONG_MAX) {
+		if (xas_retry(&xas, folio) || xa_is_value(folio))
+			continue;
+		if (folio_maybe_dma_pinned(folio)) {
+			pinned = true;
+			break;
+		}
+		if (need_resched()) {
+			xas_pause(&xas);
+			rcu_read_unlock();
+			cond_resched();
+			rcu_read_lock();
+		}
+	}
+	rcu_read_unlock();
+	return pinned;
+}
+
 static int cache_seal(struct inode *inode)
 {
 	struct object *obj = inode->i_private;
@@ -543,6 +575,15 @@ static int cache_seal(struct inode *inode)
 		mapping_allow_writable(inode->i_mapping);
 	if (err || ret)
 		return err ?: ret;
+	/*
+	 * New writable pins need a writable shared VMA, which is now denied.
+	 * GUP holds the mmap lock while pinning and munmap waits for it, so
+	 * every pin from an earlier VMA is already counted.
+	 */
+	if (cache_dma_pinned(inode->i_mapping)) {
+		mapping_allow_writable(inode->i_mapping);
+		return -EBUSY;
+	}
 
 	return 0;
 }
