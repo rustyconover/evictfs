@@ -156,6 +156,15 @@ builder mappings, such as io_uring fixed buffers and RDMA registrations, with
 `EFAULT`. A page shared by more than about a thousand references can also
 report a pin, which is rare for a private builder.
 
+The check sees pins (`FOLL_PIN`), which block-device direct I/O, io_uring
+and RDMA use. It does not see plain page references. In Linux 6.12, NFS
+and Ceph direct I/O hold plain references. A direct read from NFS or Ceph
+into a builder's mapping can therefore still land after publication if the
+builder unmaps and publishes while that read is in flight. Refusing any
+extra reference would also refuse `sendfile()` and `splice()` of a builder
+that is still being transmitted, which NGINX does. Wait for direct reads
+into the builder to finish before publishing.
+
 ## Writing through a shared mapping
 
 For a cache server that wants to handle allocation failure as a syscall

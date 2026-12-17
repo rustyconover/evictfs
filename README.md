@@ -92,9 +92,15 @@ and other workloads. Bound `max_files` and `max_dirs` too. Leave space for
 new allocations while old versions are pinned.
 
 The shrinker is memcg- and NUMA-aware. Each idle file sits on a `list_lru`
-keyed by the memory cgroup and node that charged its pages. Reclaim inside
-a cgroup evicts that cgroup's idle files first and leaves other groups'
-files alone. Quota-driven eviction at the mount's `size` or `max_files`
+keyed by the memory cgroup and node of its small bookkeeping object, which
+is allocated by the process that creates the file. Its data pages are
+charged to whichever cgroup writes them. The two differ if another process
+writes through a passed descriptor, or if the creator moves cgroups. Reclaim
+inside a cgroup evicts that cgroup's idle files first and leaves other
+groups' files alone. Booting with `cgroup.memory=nokmem` disables kernel
+memory accounting, so every object lands on the root list. Cgroup-limit
+reclaim then cannot evict evictfs files, and a cgroup that fills with them
+reaches its OOM killer. Quota-driven eviction at the mount's `size` or `max_files`
 limits still uses the mount-wide LRU, regardless of cgroup.
 
 The shrinker reports and frees memory in pages, not objects. Reclaim sizes
@@ -299,7 +305,35 @@ This is a cache for trusted VM experiments. Published files cannot be
 rewritten in place or moved individually. There are no symbolic links,
 additional hard links or per-cgroup quotas. Only staging mounts allow
 explicit file removal and replacement. Without limits, writers can exhaust
-RAM. Filesystem freeze is unsupported.
+RAM. Filesystem freeze is unsupported. Limits and the staging suffix are
+fixed at mount time. Remounting with a different value fails with EINVAL.
+`/proc/mounts` shows the current values.
+
+### Trust model
+
+Give write access only to cooperating cache workers. A user who can reach
+the mount can still affect others:
+
+- **Hold quota.** An `O_PATH` descriptor needs only search permission and
+  keeps a name from eviction. An inotify or fanotify watch needs read
+  permission. It does not stop eviction, but it keeps the evicted inode,
+  and therefore its page reservation, until the watch is removed, up to
+  `fs.inotify.max_user_watches` files. Either can cause ENOSPC for other
+  writers.
+- **Use memory outside `size=`.** Each file may carry 16 KiB of `user.`
+  extended attributes on staging mounts, and directories count only
+  against `max_dirs`. With `max_files=131072`, attributes alone could use
+  2 GiB. Set `max_dirs` and keep `max_files` proportionate.
+- **Publish another process's builder.** A process with the same uid can
+  reach an unnamed builder through `/proc/PID/fd` and link it. Named stages
+  can only be published by their creator.
+- **Slow reclaim with live stages.** Stages sit on the reclaim list while
+  their creator runs. The shrinker counts and rotates past them, and each
+  `rmdir` scans every stage on the mount.
+
+A write that `RLIMIT_FSIZE` shortens marks its builder failed. The file
+cannot grow further, so publication fails with EIO rather than publishing
+a truncated object.
 
 ### Page pins and large objects
 
