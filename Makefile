@@ -1,8 +1,8 @@
 ifneq ($(KERNELRELEASE),)
 obj-m := evictfs.o
 else
-.PHONY: setup build test pressure stress saturation soak benchmark apps diagnostic kcsan x86 dcache-control stop
-setup build test pressure stress saturation soak benchmark apps diagnostic kcsan x86 dcache-control:
+.PHONY: setup build test pressure stress saturation soak edges benchmark apps diagnostic kcsan x86 dcache-control stop
+setup build test pressure stress saturation soak edges benchmark apps diagnostic kcsan x86 dcache-control:
 	./scripts/vm $@
 stop:
 	limactl stop evictfs

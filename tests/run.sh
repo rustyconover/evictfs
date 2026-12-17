@@ -30,6 +30,17 @@ else
 fi
 if [[ $mode == soak ]]; then
     python3 -u tests/soak.py "$dir" "${2:-300}"
+elif [[ $mode == edges ]]; then
+    gcc -O2 -Wall -Wextra -Werror tests/pins.c -o tests/pins
+    # Reads from this device return 'B' bytes about two seconds after submission.
+    modprobe brd rd_nr=1 rd_size=1024
+    trap 'dmsetup remove evictfs-delay 2>/dev/null || true; rmmod brd 2>/dev/null || true; cleanup' EXIT
+    head -c 1048576 /dev/zero | tr '\0' B >/dev/ram0
+    echo "0 2048 delay /dev/ram0 0 2000" | dmsetup create evictfs-delay
+    tests/pins "$dir" /dev/mapper/evictfs-delay
+    umount "$dir"
+    mount_cache "$dir"
+    python3 -u tests/edges.py "$dir"
 elif [[ $mode == stress ]]; then
     mount_cache "$aux"
     # Keep a second cache alive while the first one churns.
