@@ -64,9 +64,11 @@ else
     mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8,max_dirs=4" none "$aux"
     python3 -u tests/limits.py "$aux"
     python3 -u tests/directories.py "$aux"
+    python3 -u tests/capacity.py "$aux"
     umount "$aux"
     mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8,staging_suffix=.tmp" none "$aux"
     python3 -u tests/staging.py "$aux"
+    python3 -u tests/capacity.py "$aux" staging
     umount "$aux"
 fi
 umount "$dir"
