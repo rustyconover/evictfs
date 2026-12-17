@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Experimental object cache for Linux 6.12. */
+#include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
@@ -598,6 +599,7 @@ static int cache_unlink(struct inode *dir, struct dentry *d)
 	return simple_unlink(dir, d);
 }
 
+enum reclaim_result { CACHE_SKIPPED, CACHE_REMOVED, CACHE_BUSY };
 enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT };
 
 /*
@@ -609,34 +611,40 @@ enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT };
  * Reuse a caller-held parent lock. Only quota scans can cross to another
  * directory while holding one, and they must never wait on its inode lock.
  */
-static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held,
-			      enum reclaim_reason reason)
+static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
+					     struct inode *held, enum reclaim_reason reason)
 {
 	struct list_head *head = staged ? &c->staging : &c->lru;
 	struct dentry *d, *parent;
 	struct inode *dir;
 	struct object *obj;
-	bool removed = false;
+	enum reclaim_result result = CACHE_SKIPPED;
 
 	spin_lock(&c->lock);
 	obj = list_first_entry_or_null(head, struct object, idle);
 	if (!obj) {
 		spin_unlock(&c->lock);
-		return false;
+		return CACHE_SKIPPED;
 	}
 	list_move_tail(&obj->idle, head);
 	if ((staged && pid_has_task(obj->creator, PIDTYPE_TGID)) ||
 	    (reason == PAGE_LIMIT && !obj->pages)) {
 		spin_unlock(&c->lock);
-		return false;
+		return CACHE_SKIPPED;
 	}
 	d = dget(obj->name);
 	spin_unlock(&c->lock);
 
 	parent = dget_parent(d);
 	dir = d_inode(parent);
-	if (dir != held && (reason == REAP_STAGE || !inode_trylock(dir)))
-		goto out;
+	if (dir != held) {
+		if (reason == REAP_STAGE)
+			goto out;
+		if (!inode_trylock(dir)) {
+			result = CACHE_BUSY;
+			goto out;
+		}
+	}
 
 	spin_lock(&c->lock);
 	spin_lock(&d->d_lock);
@@ -654,18 +662,18 @@ static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held,
 		} else {
 			c->stats.reaped++;
 		}
-		removed = true;
+		result = CACHE_REMOVED;
 	}
 	spin_unlock(&d->d_lock);
 	spin_unlock(&c->lock);
-	if (removed)
+	if (result == CACHE_REMOVED)
 		simple_unlink(dir, d);
 	if (dir != held)
 		inode_unlock(dir);
 out:
 	dput(d);
 	dput(parent);
-	return removed;
+	return result;
 }
 
 /* Called with c->lock. Check and charge in one critical section. */
@@ -689,6 +697,7 @@ static int cache_reserve(struct cache *c, struct object *obj, u64 pages,
 {
 	enum reclaim_reason reason = obj ? PAGE_LIMIT : FILE_LIMIT;
 	unsigned long stages, files;
+	bool busy, retried = false;
 	int ret = 0;
 
 	spin_lock(&c->lock);
@@ -704,10 +713,12 @@ static int cache_reserve(struct cache *c, struct object *obj, u64 pages,
 	spin_unlock(&c->lock);
 
 	/*
-	 * One pass over the initial candidates, even with concurrent refills.
+	 * Bound each pass by the initial counts, even with concurrent refills.
 	 * Only the slow path serializes. Never hold the spinlock over dput:
 	 * only final inode eviction actually returns a victim's reservation.
 	 */
+retry:
+	busy = false;
 	mutex_lock(&c->reclaim_lock);
 	spin_lock(&c->lock);
 	stages = c->staged;
@@ -717,18 +728,29 @@ static int cache_reserve(struct cache *c, struct object *obj, u64 pages,
 
 		if (staged) {
 			stages--;
-		} else {
-			/* Avoid flushing useful data for an impossible request. */
-			if (!files || (obj && pages > c->max_pages - c->used_pages +
-						       obj->pages + c->idle_pages)) {
-				c->stats.quota_failures++;
-				ret = -ENOSPC;
-				break;
-			}
+		} else if (files && (!obj || pages <= c->max_pages - c->used_pages +
+						      obj->pages + c->idle_pages)) {
 			files--;
+		} else {
+			/*
+			 * A listing can lock the parent of every candidate.
+			 * Back off once without a directory or cache lock.
+			 * Never delay ->create with its parent held.
+			 */
+			if (!files && busy && !held && !retried) {
+				spin_unlock(&c->lock);
+				mutex_unlock(&c->reclaim_lock);
+				retried = true;
+				usleep_range(50, 100);
+				goto retry;
+			}
+			c->stats.quota_failures++;
+			ret = -ENOSPC;
+			break;
 		}
 		spin_unlock(&c->lock);
-		cache_reclaim_one(c, staged, held, reason);
+		if (cache_reclaim_one(c, staged, held, reason) == CACHE_BUSY)
+			busy = true;
 		cond_resched();
 		spin_lock(&c->lock);
 	}
@@ -973,7 +995,7 @@ static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 	stages = min(sc->nr_to_scan - files, c->staged);
 	spin_unlock(&c->lock);
 	for (i = 0; i < files + stages; i++) {
-		if (cache_reclaim_one(c, i >= files, NULL, VM_SCAN))
+		if (cache_reclaim_one(c, i >= files, NULL, VM_SCAN) == CACHE_REMOVED)
 			freed++;
 		cond_resched();
 	}
