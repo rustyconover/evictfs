@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run in the Lima guest. QEMU boots a separate, diskless kernel.
 set -euo pipefail
+repo=$PWD
 src=$HOME/linux-source-6.12
 work=$HOME/evictfs-debug
 qemu=(qemu-system-aarch64 -machine virt -cpu max)
@@ -67,6 +68,7 @@ for option in "${sanitizer[@]}" PROVE_LOCKING LOCKDEP DEBUG_VM ADVISE_SYSCALLS T
 done
 make -s -C "$src" -j4 "$image" modules
 extra=panic_on_warn=1
+collect=
 marker="PASS evictfs diagnostic kernel"
 if [[ ${1:-} == dcache-control ]]; then
     # Collect the full trace and still fail the target on any report.
@@ -76,6 +78,11 @@ if [[ ${1:-} == dcache-control ]]; then
     marker="COMPLETE tmpfs lookup and unhash control"
     "$cc" -Wall -Wextra -Werror -O2 -static tests/dcache_control.c -o "$work/root/init"
 else
+    if [[ ${1:-} == kcsan && ${3:-0} == 1 ]]; then
+        # Keep running past reports; kcsan_triage.py decides the result.
+        collect=1
+        extra="panic_on_warn=0${4:+ kcsan.skip_watch=$4}"
+    fi
     cp Makefile evictfs.c "$work/module/"
     make -s -C "$src" M="$work/module" W=1 modules
     cp "$work/module/evictfs.ko" "$work/root/"
@@ -89,6 +96,16 @@ timeout 300 "${qemu[@]}" -smp 2 -m 1024 \
     -append "console=$console panic=1 $extra nokaslr" \
     | tee "$work/console.log"
 grep -q "$marker" "$work/console.log"
-if grep -E 'BUG:|WARNING:|Oops:|Kernel panic|possible circular locking|turning off the locking correctness validator|Disabling lock debugging' "$work/console.log"; then
+failures='BUG:|WARNING:|Oops:|Kernel panic|possible circular locking|turning off the locking correctness validator|Disabling lock debugging'
+if [[ -n $collect ]]; then
+    # KCSAN reports are triaged separately. Everything else still fails.
+    status=0
+    if grep -E "$failures" "$work/console.log" | grep -v '^BUG: KCSAN:'; then
+        status=1
+    fi
+    python3 "$repo/tests/kcsan_triage.py" "$work/console.log" || status=1
+    exit $status
+fi
+if grep -E "$failures" "$work/console.log"; then
     exit 1
 fi

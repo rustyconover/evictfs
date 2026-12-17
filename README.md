@@ -172,7 +172,20 @@ The guest retains build artifacts and the log in `~/evictfs-debug/console.log`.
 `make kcsan` switches the same guest source tree to KCSAN with the kernel's
 default report filters. Switching sanitizers takes a kernel rebuild.
 `KCSAN_UNFILTERED=1 make kcsan` disables the assumptions about aligned
-writes and value changes. Both modes fail on a reported race.
+writes and value changes. Both modes stop and fail on the first reported
+race.
+
+`KCSAN_COLLECT=1` keeps the kernel running past reports, then runs
+`tests/kcsan_triage.py` on the console. The run fails if either racing
+access has an evictfs function as its top frame. Reports in core kernel
+code are listed, marked `via-evictfs` when an evictfs frame appears deeper
+in the stack. Any non-KCSAN BUG, WARNING, lockdep report or oops still
+fails. `KCSAN_SKIP_WATCH=500` samples about eight times more often than
+the default of 4000, matching `make dcache-control`:
+
+```sh
+KCSAN_UNFILTERED=1 KCSAN_COLLECT=1 KCSAN_SKIP_WATCH=500 make kcsan
+```
 
 Strict-mode runs on Linux 6.12.122 report occasional races on dcache
 hash bucket heads: a plain write by the holder of a `hlist_bl` bit lock

@@ -35,6 +35,8 @@ kind of intentional pattern.
 
 ```sh
 KCSAN_UNFILTERED=1 make kcsan   # evictfs; stops at the first report
+KCSAN_UNFILTERED=1 KCSAN_COLLECT=1 KCSAN_SKIP_WATCH=500 make kcsan
+                                # evictfs; collects all, fails on evictfs frames
 make dcache-control             # tmpfs only; uses the same unfiltered config
 ```
 
@@ -113,22 +115,31 @@ dentry flags, `d_inode` and inode fields, which `d_seq` also revalidates.
 | 2026-12-17 | evictfs | strict | 1 | `__d_lookup_rcu` / `___d_drop` (log lost) |
 | 2026-12-17 | tmpfs control | strict | 1 | 8, listed above |
 | 2026-12-17 | evictfs | strict | 4 | 1, `d_alloc_parallel` (run 2); runs 1, 3, 4 clean |
+| 2026-12-17 | evictfs | strict, collect, skip_watch 4000 | 1 | 0 |
+| 2026-12-17 | evictfs | strict, collect, skip_watch 500 | 3 | 0 |
 | 2026-12-17 | evictfs | default | earlier runs | 0 |
+
+All collect-mode runs completed three diagnostic iterations (22 checks
+each) with `kcsan: strict mode configured` and the KCSAN selftest
+passing. The tmpfs control produced reports at the same sampling rate
+because it targets one name with create, unlink and lookup in a tight
+loop. The evictfs workload spreads across many names and operations.
 
 ## Limits
 
 - KCSAN samples accesses. A clean run does not prove absence of races in
   evictfs code. Two reports over five strict runs is a small sample.
-- `panic_on_warn=1` stops the evictfs run at its first report, which can
-  mask later reports. A collect-all evictfs mode would widen coverage.
+- Without `KCSAN_COLLECT=1`, `panic_on_warn=1` stops the evictfs run at
+  its first report, which can mask later reports.
+- Triage keys on the top frame of each access. An inlined evictfs helper
+  would carry its caller's name. Module code is not inlined into the core
+  kernel, so a race inside evictfs always shows an `[evictfs]` top frame.
 - Only Linux 6.12.122 on ARM64 has been tested in strict mode.
 - The attribution rests on disassembly, not source-line debug info.
 
 ## Next steps
 
-1. Add a collect-all mode for the evictfs diagnostic (`panic_on_warn=0`)
-   and fail only on reports with an `evictfs` frame.
-2. Repeat on a current mainline kernel to see whether upstream has
+1. Repeat on a current mainline kernel to see whether upstream has
    annotated these sites.
-3. Optionally build with `DEBUG_INFO` to confirm the lines with
+2. Optionally build with `DEBUG_INFO` to confirm the lines with
    `faddr2line`.

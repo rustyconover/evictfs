@@ -26,7 +26,7 @@ build|test|pressure|stress|saturation|soak|benchmark|apps|diagnostic|kcsan|x86|d
     guest sh -ec 'mkdir -p "$HOME/evictfs"'
     COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c tests bench/*.c bench/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -xf -'
     if [[ $1 == diagnostic || $1 == kcsan || $1 == x86 || $1 == dcache-control ]]; then
-        guest bash -ec 'cd "$HOME/evictfs"; bash tests/diagnostic.sh "$1" "$2"' -- "$1" "${KCSAN_UNFILTERED:-0}"
+        guest bash -ec 'cd "$HOME/evictfs"; bash tests/diagnostic.sh "$@"' -- "$1" "${KCSAN_UNFILTERED:-0}" "${KCSAN_COLLECT:-0}" "${KCSAN_SKIP_WATCH:-}"
         exit
     fi
     guest bash -ec 'cd "$HOME/evictfs"; make -C "/lib/modules/$(uname -r)/build" M="$PWD" W=1 modules'
