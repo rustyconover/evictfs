@@ -3,6 +3,7 @@
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
+#include <linux/list_lru.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/namei.h>
@@ -27,7 +28,8 @@ struct cache {
 	struct inode *root; /* excluded from the directory limit */
 	spinlock_t lock; /* both lists, object state, counters and quotas */
 	struct mutex reclaim_lock; /* serialize competing quota scans */
-	struct list_head lru;
+	struct list_lru pressure; /* reclaim by allocating cgroup and node */
+	struct list_head lru; /* quota eviction across the whole mount */
 	u64 idle_pages;
 	struct list_head staging;
 	unsigned long staged;
@@ -43,8 +45,11 @@ struct cache_attr {
 	char data[]; /* name including user. and NUL, then value */
 };
 
+static struct kmem_cache *object_cache;
+
 struct object {
 	struct list_head idle;
+	struct list_head pressure;
 	struct dentry *name; /* pinned by create or simple_link */
 	struct pid *creator; /* named builder only */
 	struct list_head attrs; /* c->lock protects bounded user metadata */
@@ -58,6 +63,7 @@ struct object {
 static void cache_idle(struct cache *c, struct object *obj)
 {
 	list_add_tail(&obj->idle, &c->lru);
+	list_lru_add_obj(&c->pressure, &obj->pressure);
 	c->count++;
 	c->idle_pages += obj->pages;
 	c->stats.idle_bytes += obj->size;
@@ -66,6 +72,7 @@ static void cache_idle(struct cache *c, struct object *obj)
 static void cache_activate(struct cache *c, struct object *obj)
 {
 	list_del_init(&obj->idle);
+	list_lru_del_obj(&c->pressure, &obj->pressure);
 	c->count--;
 	c->idle_pages -= obj->pages;
 	c->stats.idle_bytes -= obj->size;
@@ -329,7 +336,7 @@ static int cache_setxattr(const struct xattr_handler *handler, struct mnt_idmap 
 	if (buf) {
 		if (total + struct_size(new, data, len + size) > CACHE_ATTR_LIMIT)
 			return -E2BIG;
-		new = kmalloc(struct_size(new, data, len + size), GFP_KERNEL);
+		new = kmalloc(struct_size(new, data, len + size), GFP_KERNEL_ACCOUNT);
 		if (!new)
 			return -ENOMEM;
 		new->size = size;
@@ -464,18 +471,21 @@ static struct inode *cache_new_inode(struct mnt_idmap *idmap, struct inode *dir,
 
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
-	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+	/* Preallocate the memcg sublist before any non-sleeping LRU update. */
+	obj = kmem_cache_alloc_lru(object_cache, &c->pressure,
+				   GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY);
 	if (!obj) {
 		iput(inode);
 		return ERR_PTR(-ENOMEM);
 	}
 	/* On Linux 6.12 only ->create holds the parent, not ->tmpfile. */
 	if (c->max_files && cache_reserve(c, NULL, 0, named ? dir : NULL)) {
-		kfree(obj);
+		kmem_cache_free(object_cache, obj);
 		iput(inode);
 		return ERR_PTR(-ENOSPC);
 	}
 	INIT_LIST_HEAD(&obj->idle);
+	INIT_LIST_HEAD(&obj->pressure);
 	INIT_LIST_HEAD(&obj->attrs);
 	inode->i_private = obj;
 	inode->i_ino = get_next_ino();
@@ -584,6 +594,7 @@ static void cache_forget(struct cache *c, struct object *obj)
 		c->stats.bytes -= obj->size;
 	} else {
 		list_del_init(&obj->idle);
+		list_lru_del_obj(&c->pressure, &obj->pressure);
 		c->staged--;
 	}
 	obj->state = EVICTED;
@@ -604,7 +615,21 @@ enum reclaim_result { CACHE_SKIPPED, CACHE_REMOVED, CACHE_BUSY };
 enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT };
 
 /*
- * Select from a mount-wide list, pin the dentry, then drop c->lock before
+ * c->lock nests outside the list_lru lock. Rotate one candidate while both
+ * locks are held. The caller pins the name before dropping c->lock. No
+ * allocation, inode locking or eviction can happen in this callback.
+ */
+static enum lru_status cache_pick(struct list_head *item, struct list_lru_one *list,
+				  spinlock_t *lock, void *arg)
+{
+	struct object **victim = arg;
+
+	*victim = list_entry(item, struct object, pressure);
+	return LRU_ROTATE;
+}
+
+/*
+ * Select from the requested list, pin the dentry, then drop c->lock before
  * taking any inode lock. VFS operations acquire those locks in the opposite
  * order. Recheck membership, parent and references after trylock, since
  * rename, replacement or open could have won the race.
@@ -613,7 +638,8 @@ enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT };
  * directory while holding one, and they must never wait on its inode lock.
  */
 static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
-					     struct inode *held, enum reclaim_reason reason)
+					     struct inode *held, enum reclaim_reason reason,
+					     struct shrink_control *sc)
 {
 	struct list_head *head = staged ? &c->staging : &c->lru;
 	struct dentry *d, *parent;
@@ -622,12 +648,23 @@ static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
 	enum reclaim_result result = CACHE_SKIPPED;
 
 	spin_lock(&c->lock);
-	obj = list_first_entry_or_null(head, struct object, idle);
+	if (sc) {
+		unsigned long budget = 1;
+
+		obj = NULL;
+		list_lru_walk_one(&c->pressure, sc->nid, sc->memcg,
+				  cache_pick, &obj, &budget);
+		if (obj)
+			staged = obj->state == BUILDING;
+	} else {
+		obj = list_first_entry_or_null(head, struct object, idle);
+		if (obj)
+			list_move_tail(&obj->idle, head);
+	}
 	if (!obj) {
 		spin_unlock(&c->lock);
 		return CACHE_SKIPPED;
 	}
-	list_move_tail(&obj->idle, head);
 	if ((staged && pid_has_task(obj->creator, PIDTYPE_TGID)) ||
 	    (reason == PAGE_LIMIT && !obj->pages)) {
 		spin_unlock(&c->lock);
@@ -750,7 +787,7 @@ retry:
 			break;
 		}
 		spin_unlock(&c->lock);
-		if (cache_reclaim_one(c, staged, held, reason) == CACHE_BUSY)
+		if (cache_reclaim_one(c, staged, held, reason, NULL) == CACHE_BUSY)
 			busy = true;
 		cond_resched();
 		spin_lock(&c->lock);
@@ -764,7 +801,7 @@ static void cache_reap(struct cache *c, struct inode *dir, unsigned long limit)
 {
 	limit = min(limit, READ_ONCE(c->staged));
 	while (limit--) {
-		cache_reclaim_one(c, true, dir, REAP_STAGE);
+		cache_reclaim_one(c, true, dir, REAP_STAGE, NULL);
 		cond_resched();
 	}
 }
@@ -787,6 +824,7 @@ static int cache_create(struct mnt_idmap *idmap, struct inode *dir,
 	obj->name = dget(d);
 	spin_lock(&c->lock);
 	list_add_tail(&obj->idle, &c->staging);
+	list_lru_add_obj(&c->pressure, &obj->pressure);
 	c->staged++;
 	spin_unlock(&c->lock);
 	d_instantiate(d, inode);
@@ -831,6 +869,7 @@ static int cache_rename(struct mnt_idmap *idmap, struct inode *dir,
 	if (victim)
 		cache_forget(c, victim->i_private);
 	list_del_init(&obj->idle);
+	list_lru_del_obj(&c->pressure, &obj->pressure);
 	c->staged--;
 	obj->creator = NULL;
 	cache_publish(c, inode, src);
@@ -977,26 +1016,23 @@ static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
 {
 	struct cache *c = s->private_data;
 
-	return (READ_ONCE(c->count) + READ_ONCE(c->staged)) ?: SHRINK_EMPTY;
+	return list_lru_shrink_count(&c->pressure, sc) ?: SHRINK_EMPTY;
 }
 
 static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 {
 	struct cache *c = s->private_data;
-	unsigned long files, stages, i, freed = 0;
+	unsigned long budget, i, freed = 0;
 
 	if (!(sc->gfp_mask & __GFP_FS))
 		return SHRINK_STOP;
 
 	spin_lock(&c->lock);
 	c->stats.scans++;
-	/* Give abandoned stages a share without starving published objects. */
-	stages = min(sc->nr_to_scan / 2, c->staged);
-	files = min(sc->nr_to_scan - stages, c->count);
-	stages = min(sc->nr_to_scan - files, c->staged);
 	spin_unlock(&c->lock);
-	for (i = 0; i < files + stages; i++) {
-		if (cache_reclaim_one(c, i >= files, NULL, VM_SCAN) == CACHE_REMOVED)
+	budget = min(sc->nr_to_scan, list_lru_shrink_count(&c->pressure, sc));
+	for (i = 0; i < budget; i++) {
+		if (cache_reclaim_one(c, false, NULL, VM_SCAN, sc) == CACHE_REMOVED)
 			freed++;
 		cond_resched();
 	}
@@ -1028,10 +1064,12 @@ static void cache_evict_inode(struct inode *inode)
 	if (obj) {
 		struct cache_attr *a, *next;
 
+		/* Teardown can destroy still-published names after shrinker_free. */
+		list_lru_del_obj(&c->pressure, &obj->pressure);
 		list_for_each_entry_safe(a, next, &obj->attrs, link)
 			kfree(a);
 		put_pid(obj->creator);
-		kfree(obj);
+		kmem_cache_free(object_cache, obj);
 	}
 }
 
@@ -1170,8 +1208,11 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	sb->s_root = d_make_root(dir);
 	if (!sb->s_root)
 		return -ENOMEM;
-	c->shrinker = shrinker_alloc(0, "evictfs-%s", sb->s_id);
+	c->shrinker = shrinker_alloc(SHRINKER_MEMCG_AWARE | SHRINKER_NUMA_AWARE,
+				     "evictfs-%s", sb->s_id);
 	if (!c->shrinker)
+		return -ENOMEM;
+	if (list_lru_init_memcg(&c->pressure, c->shrinker))
 		return -ENOMEM;
 	c->shrinker->private_data = c;
 	c->shrinker->count_objects = cache_count;
@@ -1193,6 +1234,8 @@ static void cache_kill(struct super_block *sb)
 	if (c && c->shrinker)
 		shrinker_free(c->shrinker);
 	kill_litter_super(sb);
+	if (c)
+		list_lru_destroy(&c->pressure);
 	kfree(c);
 }
 
@@ -1205,14 +1248,24 @@ static struct file_system_type evictfs = {
 
 static int __init cache_init(void)
 {
+	int ret;
+
+	object_cache = kmem_cache_create("evictfs_object", sizeof(struct object), 0,
+					 SLAB_ACCOUNT | SLAB_RECLAIM_ACCOUNT, NULL);
+	if (!object_cache)
+		return -ENOMEM;
 	cache_aops = ram_aops;
 	cache_aops.write_begin = cache_write_begin;
-	return register_filesystem(&evictfs);
+	ret = register_filesystem(&evictfs);
+	if (ret)
+		kmem_cache_destroy(object_cache);
+	return ret;
 }
 
 static void __exit cache_exit(void)
 {
 	unregister_filesystem(&evictfs);
+	kmem_cache_destroy(object_cache);
 }
 
 module_init(cache_init);

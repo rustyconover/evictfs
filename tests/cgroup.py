@@ -31,30 +31,26 @@ def run(group):
     reader = os.open("pinned", os.O_RDONLY)
     view = mmap.mmap(reader, mib, access=mmap.ACCESS_READ, trackfd=False)
     os.close(reader)
-    # Briefly cross memory.high, leaving headroom below memory.max.
-    for n in range(23):
+    before = stats()
+    for n in range(256):
         fill(str(n))
-    events = counters(group / "memory.events")
-    assert events["high"] > 0, events
-    (group / "memory.high").write_text("max")
-    assert int((group / "memory.current").read_text()) >= 24 * mib
-    for n in range(23, 256):
-        fill(str(n))
-        assert os.statvfs(".").f_bfree == 0
         assert os.path.exists("pinned") and view[:] == block
+        assert os.path.exists("foreign")
     st = stats()
-    assert st["files"] == 24 and st["pinned_files"] == 1, st
-    assert st["quota_evictions"] == 233 and st["quota_failures"] == 0, st
+    assert st["pinned_files"] == 1, st
+    assert st["quota_evictions"] == before["quota_evictions"], st
+    assert st["evictions"] > before["evictions"] and st["quota_failures"] == 0, st
+    assert st["files"] + st["evictions"] - before["evictions"] == 258, st
+    print("PASS cgroup-local reclaim", st, flush=True)
     view.close()
-    reclaim()
-    assert os.statvfs(".").f_bfree == 24 * mib // mmap.PAGESIZE
 
 
 # Keep the supervisor outside the limit and remove only our own empty group.
+fill("foreign")
 group = Path(tempfile.mkdtemp(prefix="evictfs-", dir="/sys/fs/cgroup"))
 try:
-    (group / "memory.max").write_text(str(64 * mib))
-    (group / "memory.high").write_text(str(22 * mib))
+    (group / "memory.max").write_text(str(20 * mib))
+    (group / "memory.high").write_text(str(12 * mib))
     pid = os.fork()
     if not pid:
         try:
@@ -67,9 +63,17 @@ try:
     _, status = os.waitpid(pid, 0)
     events = counters(group / "memory.events")
     assert status == 0 and not any(events[k] for k in ("max", "oom", "oom_kill")), (status, events)
-    print("PASS 257 MiB through 24 MiB cache in 64 MiB cgroup, pinned mapping intact", events)
+    assert events["high"] > 0
+    print("PASS 257 MiB through 24 MiB cache in 20 MiB cgroup, pinned mapping intact", events)
 finally:
     group.rmdir()
+
+# Cgroup teardown reparents its remaining objects. Reopen and close after
+# removal, then make sure global reclaim can find all of them.
+with open("pinned", "rb") as f:
+    assert f.read() == block
+reclaim()
+assert os.statvfs(".").f_bfree == 24 * mib // mmap.PAGESIZE
 
 # Deliberately set memory.max below the mount ceiling. Preallocate the
 # userspace buffer outside the group so only the file charge hits that limit.
