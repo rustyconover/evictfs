@@ -67,7 +67,9 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|
     vm_running || vm_start
     # Keep build output and all privileged operations in the Linux guest.
     guest sh -ec 'mkdir -p "$HOME/evictfs"'
-    COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c tests bench/*.c bench/*.py bench/sidebyside/*.c bench/sidebyside/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -xf -'
+    # Extract with fresh mtimes (-m): copied sources keep the host's times,
+    # which can be older than a module built from a different tree.
+    COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c tests bench/*.c bench/*.py bench/sidebyside/*.c bench/sidebyside/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -mxf -'
     if [[ $1 == diagnostic || $1 == kcsan || $1 == x86 || $1 == dcache-control ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; bash tests/diagnostic.sh "$@"' -- "$1" "${KCSAN_UNFILTERED:-0}" "${KCSAN_COLLECT:-0}" "${KCSAN_SKIP_WATCH:-}"
         exit
@@ -93,8 +95,8 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|
         out="bench/results/sidebyside/$vm"
         mkdir -p "$out"
         guest bash -ec 'cd "$HOME/evictfs"; sudo rm -rf "/var/tmp/sbs/$1"
-            sudo env SBS_QUICK="$2" python3 bench/sidebyside/run.py "$1" "/var/tmp/sbs/$1" >&2
-            sudo tar -C /var/tmp/sbs -cf - "$1"' -- "${SBS_CONFIG:?}" "${SBS_QUICK:-}" | tar -C "$out" -xf -
+            sudo env SBS_QUICK="$2" SBS_TRACE="$3" SBS_SLOW_MS="$4" python3 bench/sidebyside/run.py "$1" "/var/tmp/sbs/$1" >&2
+            sudo tar -C /var/tmp/sbs -cf - "$1"' -- "${SBS_CONFIG:?}" "${SBS_QUICK:-}" "${SBS_TRACE:-}" "${SBS_SLOW_MS:-}" | tar -C "$out" -xf -
     elif [[ $1 == soak ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; sudo bash tests/run.sh soak "$1"' -- "${SOAK_SECONDS:-300}"
     elif [[ $1 != build ]]; then

@@ -5,6 +5,7 @@
 #include <linux/highmem.h>
 #include <linux/list_lru.h>
 #include <linux/memcontrol.h>
+#include <linux/oom.h>
 #include <linux/swap.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -22,11 +23,13 @@
 struct cache_stats {
 	u64 files, bytes, idle_bytes;
 	u64 hits, misses, scans, evictions, evicted_bytes;
-	u64 quota_evictions, quota_failures, reaped;
+	u64 quota_evictions, quota_failures, reaped, oom_evictions;
 };
 
 struct cache {
 	struct shrinker *shrinker;
+	struct notifier_block oom_nb;
+	bool oom_registered;
 	struct inode *root; /* excluded from the directory limit */
 	spinlock_t lock; /* both lists, object state, counters and quotas */
 	struct mutex reclaim_lock; /* serialize competing quota scans */
@@ -713,7 +716,7 @@ static int cache_unlink(struct inode *dir, struct dentry *d)
 }
 
 enum reclaim_result { CACHE_SKIPPED, CACHE_REMOVED, CACHE_BUSY };
-enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT };
+enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT, OOM_NOTIFY };
 
 /*
  * c->lock nests outside the list_lru lock. Rotate one candidate while both
@@ -796,7 +799,9 @@ static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
 		if (!staged) {
 			c->stats.evictions++;
 			c->stats.evicted_bytes += obj->size;
-			if (reason != VM_SCAN)
+			if (reason == OOM_NOTIFY)
+				c->stats.oom_evictions++;
+			else if (reason != VM_SCAN)
 				c->stats.quota_evictions++;
 		} else {
 			c->stats.reaped++;
@@ -1209,8 +1214,17 @@ static bool cache_node_short(int nid)
  * Unbounded, global reclaim emptied the cache instead. kswapd lowers its
  * priority while it scans few LRU pages, which is always true when the rest
  * of memory is unevictable or anonymous without swap, and at priority zero
- * asks for every object. Stop once the node is balanced, and never take more
- * than a 32nd of the idle data in one pass.
+ * asks for every object. Never take more than a 32nd of the idle data in
+ * one pass.
+ *
+ * Direct reclaim stops as soon as the node is balanced, to keep the stall
+ * short. kswapd takes the whole 32nd instead. Every reclaim pass scans the
+ * file LRU before it calls shrinkers, and when the rest of memory is
+ * anonymous or unevictable, that LRU is little more than the text of running
+ * programs. Stopping at the high watermark let a steady allocator wake
+ * kswapd again within milliseconds, and each wake took more text: clients
+ * stalled on major faults for 10-20 ms while gigabytes of idle objects
+ * stayed cached. The headroom spaces wakes out.
  */
 static bool cache_scan_done(struct cache *c, struct shrink_control *sc)
 {
@@ -1225,7 +1239,9 @@ static bool cache_scan_done(struct cache *c, struct shrink_control *sc)
 		return true;
 	cap = max_t(unsigned long, sc->nr_to_scan,
 		    (READ_ONCE(c->stats.idle_bytes) >> PAGE_SHIFT) / 32);
-	return reclaimed >= cap || !cache_node_short(sc->nid);
+	if (reclaimed >= cap)
+		return true;
+	return !current_is_kswapd() && !cache_node_short(sc->nid);
 }
 
 static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
@@ -1269,6 +1285,53 @@ static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 		cond_resched();
 	}
 	return freed;
+}
+
+/*
+ * Last chance before the OOM killer. The allocator's retry check counts free
+ * and LRU pages only, never shrinker memory, and with MGLRU a direct
+ * reclaimer stops after the first cgroup that yields a batch of LRU pages.
+ * A task outside the cgroups holding evictfs objects could reclaim 32 pages
+ * of program text, find the node below its min watermark and go to OOM
+ * without ever reaching this shrinker, killing a process while gigabytes of
+ * idle objects stayed cached.
+ *
+ * out_of_memory() runs this chain before choosing a victim and retries the
+ * allocation if anything was freed. Free at least a batch, so a stale OOM
+ * decision still retries, then continue while any node is short, up to a
+ * 32nd of the idle data. Memcg OOM does not run the chain; the shrinker
+ * handles memcg limits.
+ *
+ * Callers hold oom_lock and may be in a GFP_NOFS context. Eviction only
+ * trylocks directories, and idle objects have no open files or mappings, so
+ * no caller can hold a lock it needs.
+ */
+static int cache_oom_notify(struct notifier_block *nb, unsigned long unused, void *parm)
+{
+	struct cache *c = container_of(nb, struct cache, oom_nb);
+	unsigned long *freed = parm, done = 0, pages, cap, budget, i;
+	int nid;
+
+	spin_lock(&c->lock);
+	budget = c->count;
+	cap = max_t(unsigned long, SWAP_CLUSTER_MAX, c->idle_pages / 32);
+	spin_unlock(&c->lock);
+	for (i = 0; i < budget && done < cap; i++) {
+		if (done >= SWAP_CLUSTER_MAX) {
+			bool short_node = false;
+
+			for_each_online_node(nid)
+				short_node |= cache_node_short(nid);
+			if (!short_node)
+				break;
+		}
+		pages = 0;
+		if (cache_reclaim_one(c, false, NULL, OOM_NOTIFY, NULL, &pages) == CACHE_REMOVED)
+			done += max(pages, 1UL);
+		cond_resched();
+	}
+	*freed += done;
+	return NOTIFY_OK;
 }
 
 static void cache_evict_inode(struct inode *inode)
@@ -1323,8 +1386,9 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 		   st.files, st.files - idle, idle, st.bytes, st.bytes - st.idle_bytes,
 		   st.idle_bytes, st.hits, st.misses, st.scans, st.evictions,
 		   st.evicted_bytes);
-	seq_printf(seq, " dirs=%llu quota_evictions=%llu quota_failures=%llu reaped=%llu",
-		   dirs, st.quota_evictions, st.quota_failures, st.reaped);
+	seq_printf(seq, " dirs=%llu quota_evictions=%llu quota_failures=%llu reaped=%llu"
+		   " oom_evictions=%llu", dirs, st.quota_evictions, st.quota_failures,
+		   st.reaped, st.oom_evictions);
 	return 0;
 }
 
@@ -1500,6 +1564,10 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	c->shrinker->count_objects = cache_count;
 	c->shrinker->scan_objects = cache_scan;
 	shrinker_register(c->shrinker);
+	c->oom_nb.notifier_call = cache_oom_notify;
+	if (register_oom_notifier(&c->oom_nb))
+		return -ENOMEM;
+	c->oom_registered = true;
 	return 0;
 }
 
@@ -1513,6 +1581,8 @@ static void cache_kill(struct super_block *sb)
 {
 	struct cache *c = sb->s_fs_info;
 
+	if (c && c->oom_registered)
+		unregister_oom_notifier(&c->oom_nb);
 	if (c && c->shrinker)
 		shrinker_free(c->shrinker);
 	kill_litter_super(sb);

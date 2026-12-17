@@ -86,11 +86,55 @@ if config == "evictfs":
 else:
     sh("mount", "-t", "tmpfs", "-o",
        f"size={CACHE_MIB}M,nr_inodes=65536,strictatime,mode=755", "none", MNT)
+TRACE = "/sys/kernel/tracing"
+tracing = bool(os.environ.get("SBS_TRACE"))
+
+
+def tw(path, value):
+    with open(os.path.join(TRACE, path), "w") as f:
+        f.write(value)
+
+
+if tracing:
+    # Reclaim stalls of every task, and evictfs shrinker calls only.
+    tw("tracing_on", "0")
+    tw("trace", "")
+    tw("trace_clock", "mono")
+    tw("buffer_size_kb", "32768")
+    events = ["vmscan/mm_vmscan_direct_reclaim_begin", "vmscan/mm_vmscan_direct_reclaim_end",
+              "vmscan/mm_vmscan_kswapd_wake", "vmscan/mm_vmscan_kswapd_sleep"]
+    if config == "evictfs":
+        with open("/proc/kallsyms") as f:
+            scan = next(l.split()[0] for l in f if l.split()[2] == "cache_scan")
+        for e in ("vmscan/mm_shrink_slab_start", "vmscan/mm_shrink_slab_end"):
+            tw(f"events/{e}/filter", f"shrink == 0x{scan}")
+            events.append(e)
+    if os.environ["SBS_TRACE"] == "oom":
+        # Why the allocator gave up, and what each eviction attempt returned.
+        events += ["oom/reclaim_retry_zone", "oom/mark_victim"]
+        # Keep the run-up to the first kill in the ring buffer.
+        tw("events/oom/mark_victim/trigger", "traceoff")
+        if config == "evictfs":
+            tw("kprobe_events", "r:evictfs_reclaim_one cache_reclaim_one ret=$retval:s32")
+            events.append("kprobes/evictfs_reclaim_one")
+    else:
+        # Why a client is off the CPU: preempted (prev_state R) or blocked.
+        tw("events/sched/sched_switch/filter", 'prev_comm == "python3" || next_comm == "python3"')
+        tw("events/sched/sched_wakeup/filter", 'comm == "python3"')
+        events += ["sched/sched_switch", "sched/sched_wakeup", "vmscan/mm_vmscan_throttled"]
+        # Kernel stack for every uninterruptible sleep of a client.
+        tw("events/sched/sched_switch/trigger",
+           'stacktrace if prev_comm == "python3" && prev_state == 2')
+    for e in events:
+        tw(f"events/{e}/enable", "1")
+    tw("tracing_on", "1")
 hog_bin = os.path.join(out_dir, "hog")
 subprocess.run(["gcc", "-O2", "-Wall", "-o", hog_bin, os.path.join(here, "hog.c")], check=True)
 with open("/proc/sys/vm/drop_caches", "w") as f:
     f.write("3")
 psi0, oom0 = psi_totals(), vmstat("oom_kill")
+FAULT_KEYS = ("pgmajfault", "workingset_refault_file", "workingset_activate_file")
+faults0 = {k: vmstat(k) for k in FAULT_KEYS}
 
 evictor = None
 if config.startswith("tmpfs"):
@@ -109,11 +153,25 @@ samples = []
 stop = threading.Event()
 
 
+def steal_ticks():
+    with open("/proc/stat") as f:
+        return int(f.readline().split()[8])
+
+
+steal = []
+file_lru = []
+
+
 def sampler():
+    last = steal_ticks()
     while not stop.is_set():
         m = meminfo()
+        now = steal_ticks()
+        steal.append(now - last)
+        last = now
         samples.append((round(time.monotonic() - start, 1), cache_mib(), m["MemAvailable"],
                         m["AnonPages"]))
+        file_lru.append((round(time.monotonic() - start, 1), m["Active(file)"] + m["Inactive(file)"]))
         stop.wait(1)
 
 
@@ -134,6 +192,17 @@ if evictor:
     evictor.wait()
 psi1, oom1 = psi_totals(), vmstat("oom_kill")
 fs_stats = evictfs_stats() if config == "evictfs" else {}
+if tracing:
+    tw("tracing_on", "0")
+    with open(os.path.join(TRACE, "trace")) as src, open(os.path.join(out_dir, "trace.txt"), "w") as dst:
+        dst.write(src.read())
+    if os.environ["SBS_TRACE"] == "oom":
+        tw("events/oom/mark_victim/trigger", "!traceoff")
+    else:
+        tw("events/sched/sched_switch/trigger", '!stacktrace')
+    tw("events/enable", "0")
+    if os.environ["SBS_TRACE"] == "oom" and config == "evictfs":
+        tw("kprobe_events", "")
 sh("umount", MNT, check=False)
 
 # --- analysis ------------------------------------------------------------
@@ -217,6 +286,12 @@ summary["psi_some_s"] = round((psi1["some"] - psi0["some"]) / 1e6, 2)
 summary["psi_full_s"] = round((psi1["full"] - psi0["full"]) / 1e6, 2)
 summary["min_cache_mib"] = min((s[1] for s in samples if s[0] > hog_start), default=None)
 summary["evictfs"] = fs_stats
+# Faults on ordinary page cache (program text, libraries) evicted under pressure.
+summary["faults"] = {k: vmstat(k) - faults0[k] for k in FAULT_KEYS}
+summary["min_file_lru_mib"] = min((v for t, v in file_lru if t > hog_start), default=None)
+# Steal time in USER_HZ ticks per second across all vCPUs (100 = one whole vCPU).
+summary["steal_ticks_per_s"] = {"mean": round(statistics.mean(steal), 1) if steal else None,
+                                "max": max(steal, default=None)}
 with open(os.path.join(out_dir, "summary.json"), "w") as f:
     json.dump(summary, f, indent=1)
 with open(os.path.join(out_dir, "timeline.csv"), "w") as f:

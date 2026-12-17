@@ -21,6 +21,7 @@ KEYS = 32768
 OBJ = 256 * 1024
 ZIPF_S = 0.9
 MISS_MS = 2.0
+slow_ms = float(os.environ.get("SBS_SLOW_MS", "0"))
 
 fs, cache_dir, seed, duration, out = sys.argv[1:6]
 duration = float(duration)
@@ -80,6 +81,7 @@ ts, lat, kind = array.array("I"), array.array("I"), array.array("B")
 start = time.monotonic()
 while True:
     t0 = time.monotonic()
+    c0 = time.thread_time()
     if t0 - start >= duration:
         break
     key = ranks[bisect.bisect_left(cdf, rng.random() * acc)]
@@ -88,14 +90,22 @@ while True:
         fd = os.open(name, os.O_RDONLY)
     except FileNotFoundError:
         fd = -1
+    ta = tb = time.monotonic()
     if fd >= 0:
         data = os.read(fd, OBJ + 1)
+        tb = time.monotonic()
         os.close(fd)
         k = 0 if data == body(key) else 3
     else:
         time.sleep(MISS_MS / 1e3)
         k = 1 if publish(key, body(key)) else 2
     t1 = time.monotonic()
+    if slow_ms and (t1 - t0) * 1e3 >= slow_ms:
+        # Absolute CLOCK_MONOTONIC, comparable with a "mono" ftrace clock.
+        print(f"SLOW {os.getpid()} {t0:.6f} {(t1 - t0) * 1e3:.2f}ms kind={k} "
+              f"open={(ta - t0) * 1e3:.2f} read={(tb - ta) * 1e3:.2f} "
+              f"rest={(t1 - tb) * 1e3:.2f} cpu={(time.thread_time() - c0) * 1e3:.2f}",
+              file=sys.stderr, flush=True)
     ts.append(int((t0 - start) * 1e3))
     lat.append(int((t1 - t0) * 1e6))
     kind.append(k)
