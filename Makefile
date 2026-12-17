@@ -1,8 +1,8 @@
 ifneq ($(KERNELRELEASE),)
 obj-m := evictfs.o
 else
-.PHONY: setup build test pressure stress benchmark apps diagnostic stop
-setup build test pressure stress benchmark apps diagnostic:
+.PHONY: setup build test pressure stress benchmark apps diagnostic kcsan stop
+setup build test pressure stress benchmark apps diagnostic kcsan:
 	./scripts/vm $@
 stop:
 	limactl stop evictfs

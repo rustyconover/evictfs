@@ -12,8 +12,24 @@ fi
 if [[ ! -f $src/Makefile ]]; then
     tar -C "$HOME" -xf /usr/src/linux-source-6.12.tar.xz
 fi
-make -s -C "$src" KCONFIG_ALLCONFIG="$PWD/tests/diagnostic.config" allnoconfig
-for option in KASAN KASAN_GENERIC PROVE_LOCKING LOCKDEP DEBUG_VM ADVISE_SYSCALLS TRANSPARENT_HUGEPAGE FAIL_PAGE_ALLOC FAULT_INJECTION_DEBUG_FS PROC_SYSCTL MODULES SERIAL_AMBA_PL011_CONSOLE; do
+config=$PWD/tests/diagnostic.config
+sanitizer=(KASAN KASAN_GENERIC)
+if [[ ${1:-diagnostic} == kcsan ]]; then
+    sanitizer=(KCSAN KCSAN_SELFTEST KCSAN_EARLY_ENABLE)
+    # KASAN and KCSAN are mutually exclusive on this kernel.
+    sed '/^CONFIG_KASAN/d' "$config" > "$work/kcsan.config"
+    # allnoconfig otherwise turns off the runtime, selftests and Kconfig
+    # defaults for randomized sampling and report selection.
+    sanitizer+=(KCSAN_DELAY_RANDOMIZE KCSAN_SKIP_WATCH_RANDOMIZE
+                KCSAN_REPORT_RACE_UNKNOWN_ORIGIN)
+    if [[ ${2:-0} == 0 ]]; then
+        sanitizer+=(KCSAN_ASSUME_PLAIN_WRITES_ATOMIC KCSAN_REPORT_VALUE_CHANGE_ONLY)
+    fi
+    printf "CONFIG_%s=y\n" "${sanitizer[@]}" >> "$work/kcsan.config"
+    config=$work/kcsan.config
+fi
+make -s -C "$src" KCONFIG_ALLCONFIG="$config" allnoconfig
+for option in "${sanitizer[@]}" PROVE_LOCKING LOCKDEP DEBUG_VM ADVISE_SYSCALLS TRANSPARENT_HUGEPAGE FAIL_PAGE_ALLOC FAULT_INJECTION_DEBUG_FS PROC_SYSCTL MODULES SERIAL_AMBA_PL011_CONSOLE; do
     grep -qx "CONFIG_$option=y" "$src/.config" || { echo "Missing kernel option $option"; exit 1; }
 done
 make -s -C "$src" -j4 Image modules
@@ -23,7 +39,7 @@ cp "$work/module/evictfs.ko" "$work/root/"
 gcc -Wall -Wextra -Werror -O2 -static tests/diagnostic.c -o "$work/root/init"
 cd "$work/root"
 find . -print0 | cpio --null -o --format=newc > "$work/initramfs"
-timeout 180 qemu-system-aarch64 -machine virt -cpu max -smp 2 -m 1024 \
+timeout 300 qemu-system-aarch64 -machine virt -cpu max -smp 2 -m 1024 \
     -nodefaults -nographic -serial stdio -no-reboot \
     -kernel "$src/arch/arm64/boot/Image" -initrd "$work/initramfs" \
     -append 'console=ttyAMA0 earlycon panic=1 panic_on_warn=1 nokaslr' \
