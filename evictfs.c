@@ -719,10 +719,13 @@ static int cache_rename(struct mnt_idmap *idmap, struct inode *dir,
 
 	if (flags & ~RENAME_NOREPLACE)
 		return -EINVAL;
+	/* VFS locks both parents and excludes ancestry cycles. Directory
+	 * moves preserve the dentries used by all descendants on our LRU.
+	 */
 	if (d_is_dir(src))
-		return -EPERM;
+		return simple_rename(idmap, dir, src, new_dir, dst, flags);
 	creator = obj->creator;
-	if (dir != new_dir || creator != task_tgid(current) ||
+	if (creator != task_tgid(current) ||
 	    cache_temporary(c, dst->d_name.name, dst->d_name.len))
 		return -EPERM;
 	ret = cache_seal(inode);
@@ -849,6 +852,7 @@ static int cache_rmdir(struct inode *parent, struct dentry *d)
 
 static const struct inode_operations dir_iops = {
 	.lookup = cache_lookup,
+	.rename = cache_rename,
 	.mkdir = cache_mkdir,
 	.rmdir = cache_rmdir,
 	.tmpfile = cache_tmpfile,

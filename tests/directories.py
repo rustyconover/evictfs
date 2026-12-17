@@ -86,3 +86,30 @@ os.rmdir("left")
 os.rmdir("right")
 assert stats()["dirs"] == 0
 print("PASS 32 concurrent mkdir quota races across sibling directories")
+
+
+# Directory rename must retain descendant dentries on the global LRU.
+os.makedirs("source/leaf")
+os.mkdir("dest")
+os.mkdir("dest/empty")
+fd = build()
+assert os.write(fd, b"held") == 4
+publish(fd, "source/leaf/held")
+idle = build()
+publish(idle, "source/leaf/idle")
+os.close(idle)
+expect(errno.EINVAL, os.rename, "source", "source/leaf/cycle")
+expect(errno.ENOTEMPTY, os.rename, "dest/empty", "source/leaf")
+os.rename("source/leaf", "dest/empty")
+assert stats()["dirs"] == 3
+assert os.stat("source").st_nlink == 2 and os.stat("dest").st_nlink == 3
+os.rename("dest", "source/moved")
+assert os.stat(".").st_nlink == 3 and os.stat("source").st_nlink == 3
+reclaim()
+assert os.listdir("source/moved/empty") == ["held"]
+assert os.stat("source/moved/empty/held").st_ino == os.fstat(fd).st_ino
+os.close(fd)
+reclaim()
+os.removedirs("source/moved/empty")
+assert stats()["dirs"] == 0
+print("PASS subtree rename, cycle rejection, empty directory replacement and eviction")

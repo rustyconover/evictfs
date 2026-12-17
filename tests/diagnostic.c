@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
@@ -263,15 +264,21 @@ static void allocation_failures(void)
 
 static void named_publication(void)
 {
-	const char *stage = "/cache/build.tmp", *dest = "/cache/named";
+	const char *stage = "/cache/in/build.tmp";
+	const char *dest = "/cache/out/leaf/named";
 	int fd, old = -1;
 	char buf[4];
 
+	CHECK(!mkdir("/cache/in", 0700));
+	CHECK(!mkdir("/cache/out", 0700));
+	CHECK(!mkdir("/cache/out/leaf", 0700));
+	CHECK(mkdir("/cache/extra", 0700) == -1 && errno == ENOSPC);
 	for (int i = 0; i < 2; i++) {
 		fd = open(stage, O_CREAT | O_WRONLY | O_EXCL, 0600);
 		CHECK(fd >= 0 && write(fd, i ? "new" : "old", 3) == 3);
 		CHECK(!fsync(fd) && !close(fd));
 		CHECK(!setxattr(stage, "user.test", "tag", 3, 0));
+		CHECK(rmdir("/cache/in") == -1 && errno == ENOTEMPTY);
 		reclaim();
 		CHECK(!rename(stage, dest));
 		if (!i) {
@@ -286,7 +293,14 @@ static void named_publication(void)
 	CHECK(read(old, buf, 3) == 3 && !memcmp(buf, "old", 3));
 	CHECK(read(fd, buf, 3) == 3 && !memcmp(buf, "new", 3));
 	CHECK(!close(old) && !close(fd));
-	puts("PASS named staging, metadata, replacement and pinned readers");
+	close(publish("/cache/out/leaf/idle", 7));
+	CHECK(!rename("/cache/out/leaf", "/cache/in/moved"));
+	reclaim();
+	CHECK(access("/cache/in/moved/idle", F_OK) == -1 && errno == ENOENT);
+	CHECK(!rmdir("/cache/in/moved"));
+	CHECK(!rmdir("/cache/in"));
+	CHECK(!rmdir("/cache/out"));
+	puts("PASS nested rename, metadata, replacement, pinned readers and reclaim");
 }
 
 static void exercise(void)
@@ -295,7 +309,7 @@ static void exercise(void)
 	int status, fd;
 	unsigned char *p;
 
-	CHECK(!mount("none", "/cache", "evictfs", MS_NOSUID | MS_NODEV, "size=1M,max_files=128,staging_suffix=.tmp"));
+	CHECK(!mount("none", "/cache", "evictfs", MS_NOSUID | MS_NODEV, "size=1M,max_files=128,max_dirs=3,staging_suffix=.tmp"));
 	named_publication();
 	allocation_failures();
 	close(publish("/cache/test", 42));

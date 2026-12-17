@@ -1,5 +1,6 @@
 """Exercise the optional named-file protocol on a four-page staging mount."""
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import errno
 import mmap
 import os
@@ -7,7 +8,7 @@ import signal
 import sys
 import threading
 
-from common import build, expect, publish, reclaim, stats
+from common import build, expect, libc, publish, reclaim, stats
 
 os.chdir(sys.argv[1])
 page = mmap.PAGESIZE
@@ -127,3 +128,48 @@ with ThreadPoolExecutor(max_workers=2) as pool:
 reclaim()
 capacity(4, 8)
 print("PASS 200 atomic replacements and 1,000 concurrent reads and listings")
+
+# Publish across unrelated parents and replace while a reader owns the old file.
+os.makedirs("incoming/worker")
+os.makedirs("objects/a/bc")
+src, dest = "incoming/worker/fill.tmp", "objects/a/bc/key"
+stage(src, b"first")
+assert os.listdir("incoming/worker") == []
+expect(errno.ENOTEMPTY, os.rmdir, "incoming/worker")
+os.setxattr(src, key, b"origin")
+os.rename(src, dest)
+pinned = os.open(dest, os.O_RDONLY)
+assert os.getxattr(pinned, key) == b"origin"
+stage(src, b"second")
+# renameat2(AT_FDCWD, ..., AT_FDCWD, ..., RENAME_NOREPLACE)
+assert libc.renameat2(-100, src.encode(), -100, dest.encode(), 1) == -1
+assert ctypes.get_errno() == errno.EEXIST
+os.replace(src, dest)
+assert os.read(pinned, page) == b"first"
+with open(dest, "rb") as current:
+    assert current.read() == b"second"
+os.close(pinned)
+
+fd = os.open(src, os.O_CREAT | os.O_RDWR, 0o600)
+os.ftruncate(fd, page)
+with mmap.mmap(fd, page, trackfd=False):
+    expect(errno.EBUSY, os.replace, src, dest)
+expect(errno.ENOSPC, os.ftruncate, fd, 5 * page)
+expect(errno.ENOSPC, os.replace, src, dest)
+expect(errno.ENOSPC, os.close, fd)
+os.unlink(src)
+with open(dest, "rb") as current:
+    assert current.read() == b"second"
+reclaim()
+assert not os.listdir("objects/a/bc")
+os.removedirs("objects/a/bc")
+
+pid = os.fork()
+if not pid:
+    stage(src, b"abandoned")
+    os._exit(0)
+assert os.waitpid(pid, 0)[1] == 0
+os.removedirs("incoming/worker")
+capacity(4, 8)
+assert stats()["dirs"] == 0
+print("PASS cross-directory publication, pinned replacement, failed fills and orphan cleanup")
