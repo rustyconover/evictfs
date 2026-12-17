@@ -1,0 +1,248 @@
+Booting Linux on physical CPU 0x0000000000 [0x000f0510]
+Linux version 6.12.122 (rusty@lima-evictfs) (gcc (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #7 SMP Thu Dec 17 01:09:31 EST 2026
+random: crng init done
+Machine model: linux,dummy-virt
+earlycon: pl11 at MMIO 0x0000000009000000 (options '')
+printk: legacy bootconsole [pl11] enabled
+OF: reserved mem: Reserved memory: No reserved-memory node in the DT
+Zone ranges:
+  Normal   [mem 0x0000000040000000-0x000000007fffffff]
+Movable zone start for each node
+Early memory node ranges
+  node   0: [mem 0x0000000040000000-0x000000007fffffff]
+Initmem setup node 0 [mem 0x0000000040000000-0x000000007fffffff]
+psci: probing for conduit method from DT.
+psci: PSCIv1.1 detected in firmware.
+psci: Using standard PSCI v0.2 function IDs
+psci: Trusted OS migration not required
+psci: SMC Calling Convention v1.0
+percpu: Embedded 28 pages/cpu s76192 r8192 d30304 u114688
+Detected PIPT I-cache on CPU0
+CPU features: detected: 52-bit Virtual Addressing (LPA2)
+CPU features: detected: Spectre-v4
+CPU features: kernel page table isolation disabled by kernel configuration
+alternatives: applying boot alternatives
+Kernel command line: console=ttyAMA0 earlycon panic=1 panic_on_warn=1 nokaslr
+Unknown kernel command line parameters "nokaslr", will be passed to user space.
+Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+Built 1 zonelists, mobility grouping on.  Total pages: 262144
+mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+software IO TLB: SWIOTLB bounce buffer size adjusted to 1MB
+software IO TLB: area num 2.
+software IO TLB: mapped [mem 0x000000007ec00000-0x000000007ed00000] (1MB)
+SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+Running RCU self tests
+Running RCU synchronous self tests
+rcu: Hierarchical RCU implementation.
+rcu: 	RCU lockdep checking is enabled.
+rcu: 	RCU restricting CPUs from NR_CPUS=4 to nr_cpu_ids=2.
+rcu: RCU calculated value of scheduler-enlistment delay is 25 jiffies.
+rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=2
+Running RCU synchronous self tests
+NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+Root IRQ handler: gic_handle_irq
+rcu: srcu_init: Setting srcu_struct sizes based on contention.
+clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 7645041785100000 ns
+arch_timer: cp15 timer(s) running at 1000.00MHz (virt).
+clocksource: arch_sys_counter: mask: 0x1fffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns
+sched_clock: 61 bits at 1000MHz, resolution 1ns, wraps every 4398046511103ns
+Lock dependency validator: Copyright (c) 2006 Red Hat, Inc., Ingo Molnar
+... MAX_LOCKDEP_SUBCLASSES:  8
+... MAX_LOCK_DEPTH:          48
+... MAX_LOCKDEP_KEYS:        8192
+... CLASSHASH_SIZE:          4096
+... MAX_LOCKDEP_ENTRIES:     32768
+... MAX_LOCKDEP_CHAINS:      65536
+... CHAINHASH_SIZE:          32768
+ memory used by lock dependency info: 6429 kB
+ memory used for stack traces: 4224 kB
+ per task-struct memory footprint: 1920 bytes
+Calibrating delay loop (skipped), value calculated using timer frequency.. 2000.00 BogoMIPS (lpj=4000000)
+pid_max: default: 32768 minimum: 301
+Mount-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+Mountpoint-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+kcsan: enabled early
+kcsan: strict mode configured
+Running RCU synchronous self tests
+Running RCU synchronous self tests
+rcu: Hierarchical SRCU implementation.
+rcu: 	Max phase no-delay instances is 1000.
+smp: Bringing up secondary CPUs ...
+Detected PIPT I-cache on CPU1
+CPU1: Booted secondary processor 0x0000000001 [0x000f0510]
+smp: Brought up 1 node, 2 CPUs
+SMP: Total of 2 processors activated.
+CPU: All CPU(s) started at EL1
+CPU features: detected: 32-bit EL0 Support
+CPU features: detected: ARMv8.4 Translation Table Level
+CPU features: detected: Instruction cache invalidation not required for I/D coherence
+CPU features: detected: Data cache clean to the PoU not required for I/D coherence
+CPU features: detected: CRC32 instructions
+CPU features: detected: Data independent timing control (DIT)
+CPU features: detected: Enhanced Counter Virtualization
+CPU features: detected: Enhanced Counter Virtualization (CNTPOFF)
+CPU features: detected: Enhanced Virtualization Traps
+CPU features: detected: Fine Grained Traps
+CPU features: detected: RCpc load-acquire (LDAPR)
+CPU features: detected: 52-bit Virtual Addressing for KVM (LPA2)
+CPU features: detected: Memory Copy and Memory Set instructions
+CPU features: detected: Random Number Generator
+CPU features: detected: Speculation barrier (SB)
+CPU features: detected: Stage-2 Force Write-Back
+CPU features: detected: Trap EL0 IMPLEMENTATION DEFINED functionality
+CPU features: detected: TLB range maintenance instructions
+CPU features: detected: WFx with timeout
+CPU features: detected: Speculative Store Bypassing Safe (SSBS)
+alternatives: applying system-wide alternatives
+Memory: 1002912K/1048576K available (4288K kernel code, 2268K rwdata, 1068K rodata, 512K init, 11359K bss, 41720K reserved, 0K cma-reserved)
+devtmpfs: initialized
+Running RCU synchronous self tests
+Running RCU synchronous self tests
+futex hash table entries: 512 (order: 4, 65536 bytes, linear)
+27856 pages in range for non-PLT usage
+519376 pages in range for PLT usage
+DMA: preallocated 128 KiB GFP_KERNEL pool for atomic allocations
+kcsan: selftest: 3/3 tests passed
+ASID allocator initialised with 65536 entries
+Serial: AMBA PL011 UART driver
+9000000.pl011: ttyAMA0 at MMIO 0x9000000 (irq = 13, base_baud = 0) is a PL011 rev1
+printk: legacy console [ttyAMA0] enabled
+printk: legacy console [ttyAMA0] enabled
+printk: legacy bootconsole [pl11] disabled
+printk: legacy bootconsole [pl11] disabled
+clocksource: Switched to clocksource arch_sys_counter
+Unpacking initramfs...
+Freeing initrd memory: 752K
+workingset: timestamp_bits=46 max_order=18 bucket_order=0
+clk: Disabling unused clocks
+Freeing unused kernel memory: 512K
+Run /init as init process
+evictfs: loading out-of-tree module taints kernel.
+PASS quota eviction during named and unnamed create, truncate and write
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+PASS nested rename, metadata, replacement, pinned readers and reclaim
+PASS worker discards failed prefault even when fsync succeeds
+PASS shared mmap allocation failure via store (SIGBUS), parent sync/close and rejected publish
+PASS shared mmap allocation failure via MADV_POPULATE_WRITE (ENOMEM), parent sync/close and rejected publish
+init (1): drop_caches: 2
+PASS prefaulted store under allocation failure and successful publication
+init (1): drop_caches: 2
+PASS ENOMEM, short append, sticky sync/close, rejected publish and fresh rebuild
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+PASS quota eviction during named and unnamed create, truncate and write
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+PASS nested rename, metadata, replacement, pinned readers and reclaim
+PASS worker discards failed prefault even when fsync succeeds
+PASS shared mmap allocation failure via store (SIGBUS), parent sync/close and rejected publish
+PASS shared mmap allocation failure via MADV_POPULATE_WRITE (ENOMEM), parent sync/close and rejected publish
+init (1): drop_caches: 2
+PASS prefaulted store under allocation failure and successful publication
+init (1): drop_caches: 2
+PASS ENOMEM, short append, sticky sync/close, rejected publish and fresh rebuild
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+init (1): drop_caches: 2
+==================================================================
+BUG: KCSAN: data-race in d_alloc_parallel / d_alloc_parallel
+
+read-write (marked) to 0xffff80008131af48 of 8 bytes by task 1 on cpu 0:
+ d_alloc_parallel+0x2a8/0xcd8
+ __lookup_slow+0xd4/0x1e8
+ walk_component+0xd0/0x260
+ path_lookupat+0xb8/0x2c0
+ filename_lookup+0xfc/0x1e8
+ user_path_at+0x44/0x68
+ do_faccessat+0x6c/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+write to 0xffff80008131af48 of 8 bytes by task 45 on cpu 1:
+ d_alloc_parallel+0x694/0xcd8
+ lookup_open.isra.0+0x430/0x67c
+ path_openat+0x7b0/0xc0c
+ do_filp_open+0xf4/0x1b8
+ do_sys_openat2+0xa8/0xe0
+ __arm64_sys_openat+0x80/0xb8
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 1 UID: 0 PID: 45 Comm: init Tainted: G           O       6.12.122 #7
+Tainted: [O]=OOT_MODULE
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+Kernel panic - not syncing: KCSAN: panic_on_warn set ...
+SMP: stopping secondary CPUs
+Kernel Offset: disabled
+CPU features: 0x00,00000005,00177058,035a5c0b
+Memory Limit: none
+Rebooting in 1 seconds..

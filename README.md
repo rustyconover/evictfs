@@ -174,12 +174,13 @@ default report filters. Switching sanitizers takes a kernel rebuild.
 `KCSAN_UNFILTERED=1 make kcsan` disables the assumptions about aligned
 writes and value changes. Both modes fail on a reported race.
 
-A run without those filters on Linux 6.12.122 flagged a marked lookup read
-in `__d_lookup_rcu` racing the hash bucket unlock in `___d_drop` during
-shrinker eviction. A separate tmpfs-only guest without the module reported
-the same write instruction against `__d_lookup` before the control timed
-out. That implicates a shared VFS path. The exact RCU lookup report still
-needs review. A clean sampled run cannot rule out a race.
+Strict-mode runs on Linux 6.12.122 report occasional races on dcache
+hash bucket heads: a plain write by the holder of a `hlist_bl` bit lock
+racing a marked access from an RCU reader or another CPU spinning on that
+lock. Every frame is generic VFS code. A tmpfs-only control without the
+module, on the same kernel build, logged eight reports of the same family.
+See [the full analysis, traces and run log](docs/kcsan-dcache-race.md).
+Sampling means a clean run cannot rule out a race in evictfs itself.
 
 ## Verification on ARM64
 
@@ -251,8 +252,7 @@ explicit file removal and replacement. Without limits, writers can exhaust
 RAM. The shrinker counts objects regardless of size. Pinned pages
 can outlive removal, so an eviction count does not measure physical memory freed.
 Publication still needs a review of long-lived external page pins and DMA.
-The tests are bounded. Further work includes review of the race report above,
-multi-day soaks, other kernels, broader fault injection and maximum object sizes. Filesystem freeze is unsupported.
+The tests are bounded. Further work includes multi-day soaks, other kernels, broader fault injection and maximum object sizes. Filesystem freeze is unsupported.
 
 ## Related work
 

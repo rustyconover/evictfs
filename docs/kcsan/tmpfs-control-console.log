@@ -1,0 +1,367 @@
+Booting Linux on physical CPU 0x0000000000 [0x000f0510]
+Linux version 6.12.122 (rusty@lima-evictfs) (gcc (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #7 SMP Thu Dec 17 01:09:31 EST 2026
+random: crng init done
+Machine model: linux,dummy-virt
+earlycon: pl11 at MMIO 0x0000000009000000 (options '')
+printk: legacy bootconsole [pl11] enabled
+OF: reserved mem: Reserved memory: No reserved-memory node in the DT
+Zone ranges:
+  Normal   [mem 0x0000000040000000-0x000000007fffffff]
+Movable zone start for each node
+Early memory node ranges
+  node   0: [mem 0x0000000040000000-0x000000007fffffff]
+Initmem setup node 0 [mem 0x0000000040000000-0x000000007fffffff]
+psci: probing for conduit method from DT.
+psci: PSCIv1.1 detected in firmware.
+psci: Using standard PSCI v0.2 function IDs
+psci: Trusted OS migration not required
+psci: SMC Calling Convention v1.0
+percpu: Embedded 28 pages/cpu s76192 r8192 d30304 u114688
+Detected PIPT I-cache on CPU0
+CPU features: detected: 52-bit Virtual Addressing (LPA2)
+CPU features: detected: Spectre-v4
+CPU features: kernel page table isolation disabled by kernel configuration
+alternatives: applying boot alternatives
+Kernel command line: console=ttyAMA0 earlycon panic=1 panic_on_warn=0 kcsan.skip_watch=500 nokaslr
+Unknown kernel command line parameters "nokaslr", will be passed to user space.
+Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+Built 1 zonelists, mobility grouping on.  Total pages: 262144
+mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+software IO TLB: SWIOTLB bounce buffer size adjusted to 1MB
+software IO TLB: area num 2.
+software IO TLB: mapped [mem 0x000000007ec00000-0x000000007ed00000] (1MB)
+SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+Running RCU self tests
+Running RCU synchronous self tests
+rcu: Hierarchical RCU implementation.
+rcu: 	RCU lockdep checking is enabled.
+rcu: 	RCU restricting CPUs from NR_CPUS=4 to nr_cpu_ids=2.
+rcu: RCU calculated value of scheduler-enlistment delay is 25 jiffies.
+rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=2
+Running RCU synchronous self tests
+NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+Root IRQ handler: gic_handle_irq
+rcu: srcu_init: Setting srcu_struct sizes based on contention.
+clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 7645041785100000 ns
+arch_timer: cp15 timer(s) running at 1000.00MHz (virt).
+clocksource: arch_sys_counter: mask: 0x1fffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns
+sched_clock: 61 bits at 1000MHz, resolution 1ns, wraps every 4398046511103ns
+Lock dependency validator: Copyright (c) 2006 Red Hat, Inc., Ingo Molnar
+... MAX_LOCKDEP_SUBCLASSES:  8
+... MAX_LOCK_DEPTH:          48
+... MAX_LOCKDEP_KEYS:        8192
+... CLASSHASH_SIZE:          4096
+... MAX_LOCKDEP_ENTRIES:     32768
+... MAX_LOCKDEP_CHAINS:      65536
+... CHAINHASH_SIZE:          32768
+ memory used by lock dependency info: 6429 kB
+ memory used for stack traces: 4224 kB
+ per task-struct memory footprint: 1920 bytes
+Calibrating delay loop (skipped), value calculated using timer frequency.. 2000.00 BogoMIPS (lpj=4000000)
+pid_max: default: 32768 minimum: 301
+Mount-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+Mountpoint-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+kcsan: enabled early
+kcsan: strict mode configured
+Running RCU synchronous self tests
+Running RCU synchronous self tests
+rcu: Hierarchical SRCU implementation.
+rcu: 	Max phase no-delay instances is 1000.
+smp: Bringing up secondary CPUs ...
+Detected PIPT I-cache on CPU1
+CPU1: Booted secondary processor 0x0000000001 [0x000f0510]
+smp: Brought up 1 node, 2 CPUs
+SMP: Total of 2 processors activated.
+CPU: All CPU(s) started at EL1
+CPU features: detected: 32-bit EL0 Support
+CPU features: detected: ARMv8.4 Translation Table Level
+CPU features: detected: Instruction cache invalidation not required for I/D coherence
+CPU features: detected: Data cache clean to the PoU not required for I/D coherence
+CPU features: detected: CRC32 instructions
+CPU features: detected: Data independent timing control (DIT)
+CPU features: detected: Enhanced Counter Virtualization
+CPU features: detected: Enhanced Counter Virtualization (CNTPOFF)
+CPU features: detected: Enhanced Virtualization Traps
+CPU features: detected: Fine Grained Traps
+CPU features: detected: RCpc load-acquire (LDAPR)
+CPU features: detected: 52-bit Virtual Addressing for KVM (LPA2)
+CPU features: detected: Memory Copy and Memory Set instructions
+CPU features: detected: Random Number Generator
+CPU features: detected: Speculation barrier (SB)
+CPU features: detected: Stage-2 Force Write-Back
+CPU features: detected: Trap EL0 IMPLEMENTATION DEFINED functionality
+CPU features: detected: TLB range maintenance instructions
+CPU features: detected: WFx with timeout
+CPU features: detected: Speculative Store Bypassing Safe (SSBS)
+alternatives: applying system-wide alternatives
+Memory: 1002612K/1048576K available (4288K kernel code, 2268K rwdata, 1068K rodata, 512K init, 11359K bss, 41732K reserved, 0K cma-reserved)
+devtmpfs: initialized
+Running RCU synchronous self tests
+Running RCU synchronous self tests
+futex hash table entries: 512 (order: 4, 65536 bytes, linear)
+27856 pages in range for non-PLT usage
+519376 pages in range for PLT usage
+DMA: preallocated 128 KiB GFP_KERNEL pool for atomic allocations
+kcsan: selftest: 3/3 tests passed
+ASID allocator initialised with 65536 entries
+Serial: AMBA PL011 UART driver
+9000000.pl011: ttyAMA0 at MMIO 0x9000000 (irq = 13, base_baud = 0) is a PL011 rev1
+printk: legacy console [ttyAMA0] enabled
+printk: legacy console [ttyAMA0] enabled
+printk: legacy bootconsole [pl11] disabled
+printk: legacy bootconsole [pl11] disabled
+clocksource: Switched to clocksource arch_sys_counter
+Unpacking initramfs...
+workingset: timestamp_bits=46 max_order=18 bucket_order=0
+Freeing initrd memory: 764K
+clk: Disabling unused clocks
+Freeing unused kernel memory: 512K
+Run /init as init process
+BEGIN tmpfs lookup and unhash control
+==================================================================
+BUG: KCSAN: data-race in lookup_fast / vfs_unlink
+
+write to 0xfff0000001c03270 of 4 bytes by task 1 on cpu 0:
+ vfs_unlink+0x1c8/0x284
+ do_unlinkat+0x2b0/0x368
+ __arm64_sys_unlinkat+0x58/0xa0
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+read to 0xfff0000001c03270 of 4 bytes by task 39 on cpu 1:
+ lookup_fast+0x84/0x200
+ walk_component+0x34/0x260
+ path_lookupat+0xb8/0x2c0
+ filename_lookup+0xfc/0x1e8
+ user_path_at+0x44/0x68
+ do_faccessat+0x6c/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 1 UID: 0 PID: 39 Comm: init Not tainted 6.12.122 #7
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+==================================================================
+BUG: KCSAN: data-race in __d_instantiate / step_into
+
+write to 0xfff0000001c037b8 of 8 bytes by task 1 on cpu 0:
+ __d_instantiate+0x144/0x1b0
+ d_instantiate+0x44/0x64
+ shmem_mknod+0xd0/0x120
+ shmem_create+0x14/0x20
+ lookup_open.isra.0+0x39c/0x67c
+ path_openat+0x4fc/0xc0c
+ do_filp_open+0xf4/0x1b8
+ do_sys_openat2+0xa8/0xe0
+ __arm64_sys_openat+0x80/0xb8
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+read to 0xfff0000001c037b8 of 8 bytes by task 39 on cpu 1:
+ step_into+0x90/0xa44
+ walk_component+0x74/0x260
+ path_lookupat+0xb8/0x2c0
+ filename_lookup+0xfc/0x1e8
+ user_path_at+0x44/0x68
+ do_faccessat+0x6c/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 1 UID: 0 PID: 39 Comm: init Not tainted 6.12.122 #7
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+==================================================================
+BUG: KCSAN: data-race in __d_lookup_rcu / __d_rehash
+
+read (marked) to 0xfff000003ed49268 of 8 bytes by task 39 on cpu 1:
+ __d_lookup_rcu+0x74/0x244
+ lookup_fast+0x44/0x200
+ walk_component+0x34/0x260
+ path_lookupat+0xb8/0x2c0
+ filename_lookup+0xfc/0x1e8
+ user_path_at+0x44/0x68
+ do_faccessat+0x6c/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+write to 0xfff000003ed49268 of 8 bytes by task 1 on cpu 0:
+ __d_rehash+0x11c/0x1b8
+ d_add+0x330/0x340
+ simple_lookup+0x5c/0x80
+ lookup_open.isra.0+0x320/0x67c
+ path_openat+0x4fc/0xc0c
+ do_filp_open+0xf4/0x1b8
+ do_sys_openat2+0xa8/0xe0
+ __arm64_sys_openat+0x80/0xb8
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 0 UID: 0 PID: 1 Comm: init Not tainted 6.12.122 #7
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+==================================================================
+BUG: KCSAN: data-race in lookup_fast / vfs_unlink
+
+write to 0xfff0000001c033a8 of 4 bytes by task 1 on cpu 0:
+ vfs_unlink+0x1c8/0x284
+ do_unlinkat+0x2b0/0x368
+ __arm64_sys_unlinkat+0x58/0xa0
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+read to 0xfff0000001c033a8 of 4 bytes by task 39 on cpu 1:
+ lookup_fast+0x84/0x200
+ walk_component+0x34/0x260
+ path_lookupat+0xb8/0x2c0
+ filename_lookup+0xfc/0x1e8
+ user_path_at+0x44/0x68
+ do_faccessat+0x6c/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 1 UID: 0 PID: 39 Comm: init Not tainted 6.12.122 #7
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+==================================================================
+BUG: KCSAN: data-race in inode_permission / inode_permission
+
+write to 0xfff000000191ac22 of 2 bytes by task 39 on cpu 1:
+ inode_permission+0x178/0x198
+ do_faccessat+0xc8/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+read to 0xfff000000191ac22 of 2 bytes by task 1 on cpu 0:
+ inode_permission+0x2c/0x198
+ may_open+0x98/0x1a0
+ path_openat+0x700/0xc0c
+ do_filp_open+0xf4/0x1b8
+ do_sys_openat2+0xa8/0xe0
+ __arm64_sys_openat+0x80/0xb8
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+value changed: 0x0004 -> 0x0005
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 0 UID: 0 PID: 1 Comm: init Not tainted 6.12.122 #7
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+==================================================================
+BUG: KCSAN: data-race in step_into+0x7c/0xa44
+
+race at unknown origin, with read to 0xfff0000001c03888 of 4 bytes by task 39 on cpu 1:
+ step_into+0x7c/0xa44
+ walk_component+0x74/0x260
+ path_lookupat+0xb8/0x2c0
+ filename_lookup+0xfc/0x1e8
+ user_path_at+0x44/0x68
+ do_faccessat+0x6c/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+value changed: 0x00000008 -> 0x00400008
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 1 UID: 0 PID: 39 Comm: init Not tainted 6.12.122 #7
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+==================================================================
+BUG: KCSAN: data-race in __d_lookup_rcu / __d_rehash
+
+read (marked) to 0xfff000003ed49268 of 8 bytes by task 39 on cpu 1:
+ __d_lookup_rcu+0x74/0x244
+ lookup_fast+0x44/0x200
+ walk_component+0x34/0x260
+ path_lookupat+0xb8/0x2c0
+ filename_lookup+0xfc/0x1e8
+ user_path_at+0x44/0x68
+ do_faccessat+0x6c/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+write to 0xfff000003ed49268 of 8 bytes by task 1 on cpu 0:
+ __d_rehash+0x11c/0x1b8
+ d_add+0x330/0x340
+ simple_lookup+0x5c/0x80
+ lookup_open.isra.0+0x320/0x67c
+ path_openat+0x4fc/0xc0c
+ do_filp_open+0xf4/0x1b8
+ do_sys_openat2+0xa8/0xe0
+ __arm64_sys_openat+0x80/0xb8
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 0 UID: 0 PID: 1 Comm: init Not tainted 6.12.122 #7
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+==================================================================
+BUG: KCSAN: data-race in lookup_fast / vfs_unlink
+
+read to 0xfff0000001c039c0 of 4 bytes by task 39 on cpu 1:
+ lookup_fast+0x84/0x200
+ walk_component+0x34/0x260
+ path_lookupat+0xb8/0x2c0
+ filename_lookup+0xfc/0x1e8
+ user_path_at+0x44/0x68
+ do_faccessat+0x6c/0x3b4
+ __arm64_sys_faccessat+0x44/0x60
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+write to 0xfff0000001c039c0 of 4 bytes by task 1 on cpu 0:
+ vfs_unlink+0x1c8/0x284
+ do_unlinkat+0x2b0/0x368
+ __arm64_sys_unlinkat+0x58/0xa0
+ do_el0_svc+0xa0/0x180
+ el0_svc+0x34/0xa0
+ el0t_64_sync_handler+0xc0/0xd8
+ el0t_64_sync+0x14c/0x150
+
+Reported by Kernel Concurrency Sanitizer on:
+CPU: 0 UID: 0 PID: 1 Comm: init Not tainted 6.12.122 #7
+Hardware name: linux,dummy-virt (DT)
+==================================================================
+COMPLETE tmpfs lookup and unhash control
+reboot: Power down
