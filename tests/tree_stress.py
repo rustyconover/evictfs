@@ -19,6 +19,7 @@ stop = threading.Event()
 gate = threading.Barrier(7, timeout=10)
 keys = [str(i) for i in range(8)]
 size = 8192
+limit = os.statvfs(".").f_files
 
 
 def writer(i):
@@ -28,13 +29,19 @@ def writer(i):
     # directory as it moves between parents. The last target can vanish.
     targets = [(root_dirs[1 - i], ""), (tree, ""), (None, "cycle/bin/")]
     rng = random.Random(i)
-    published = 0
+    published = failures = 0
     gate.wait()
     while not stop.is_set():
         target, prefix = rng.choice(targets)
         key = rng.choice(keys)
         data = (bytes([int(key), i]) + rng.randbytes(14)) * (size // 16)
-        fd = os.open(src, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o600, dir_fd=origin)
+        try:
+            fd = os.open(src, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o600, dir_fd=origin)
+        except OSError as exc:
+            if not limit or exc.errno != errno.ENOSPC:
+                raise
+            failures += 1
+            continue
         try:
             assert os.write(fd, data) == size
             if rng.randrange(2):
@@ -52,7 +59,7 @@ def writer(i):
         finally:
             if fd is not None:
                 os.close(fd)
-    return published
+    return published, failures
 
 
 def reader(i):
@@ -110,6 +117,8 @@ def shrink():
         snapshot = stats()
         assert snapshot["bytes"] == size * snapshot["files"]
         assert 0 <= snapshot["files"] <= 4 * len(keys)
+        if limit:
+            assert snapshot["files"] <= limit and os.statvfs(".").f_ffree <= limit
         stop.wait(0.005)
 
 
@@ -141,7 +150,12 @@ os.rmdir("b/tree" if moves.result() % 2 else "a/tree")
 for path in ("a", "b", "cycle/bin", "cycle"):
     os.rmdir(path)
 assert stats()["dirs"] == 0 and not os.listdir()
-counts = [sum(j.result() for j in group) for group in (writers, readers)]
+published, failures = map(sum, zip(*(w.result() for w in writers)))
+if limit:
+    assert st["quota_evictions"] > 0 and st["quota_failures"] == failures, st
+    assert os.statvfs(".").f_ffree == limit
+    print("PASS staged quota evictions and rejected creates", st["quota_evictions"], failures)
+counts = [published, sum(j.result() for j in readers)]
 counts.extend([moves.result(), removals.result()])
 assert min(counts) > 0, counts
 print(f"PASS {seconds}s cross-directory publications, reads, subtree moves, rmdir cycles", counts)

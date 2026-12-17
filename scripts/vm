@@ -18,7 +18,7 @@ setup)
             build-essential kmod python3 "linux-headers-$(uname -r)"
     '
     ;;
-build|test|pressure|stress|benchmark|apps|diagnostic|kcsan)
+build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan)
     if [[ $(limactl list --format '{{.Status}}' evictfs) != Running ]]; then
         limactl start -y evictfs
     fi
@@ -49,5 +49,5 @@ build|test|pressure|stress|benchmark|apps|diagnostic|kcsan)
         guest bash -ec 'cd "$HOME/evictfs"; sudo bash tests/run.sh "$1" "$2"' -- "$1" "${STRESS_SECONDS:-30}"
     fi
     ;;
-*) echo 'usage: scripts/vm setup|build|test|pressure|stress|benchmark|apps|diagnostic|kcsan' >&2; exit 2 ;;
+*) echo 'usage: scripts/vm setup|build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan' >&2; exit 2 ;;
 esac

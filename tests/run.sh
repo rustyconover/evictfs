@@ -18,7 +18,14 @@ mount_cache() {
 start=$(date "+%F %T")
 insmod ./evictfs.ko
 loaded=1
-mount_cache "$dir"
+tree_limit=
+if [[ $mode == saturation ]]; then
+    mode=stress
+    tree_limit=,max_files=12
+    mount -t evictfs -o nodev,nosuid,noexec,size=256K none "$dir"
+else
+    mount_cache "$dir"
+fi
 if [[ $mode == stress ]]; then
     mount_cache "$aux"
     # Keep a second cache alive while the first one churns.
@@ -42,7 +49,7 @@ PY
         mount_cache "$aux"
     done
     umount "$aux"
-    mount -t evictfs -o nodev,nosuid,noexec,staging_suffix=.tmp,max_dirs=16 none "$aux"
+    mount -t evictfs -o nodev,nosuid,noexec,staging_suffix=.tmp,max_dirs=16"$tree_limit" none "$aux"
     python3 -u tests/tree_stress.py "$aux" "${2:-30}" &
     tree_worker=$!
     rc=0
@@ -70,6 +77,14 @@ else
     python3 -u tests/staging.py "$aux"
     python3 -u tests/capacity.py "$aux" staging
     umount "$aux"
+    if [[ $mode == pressure ]]; then
+        mount -t evictfs -o nodev,nosuid,noexec,size=24M,max_files=32 none "$aux"
+        gcc -O2 -Wall -Wextra -Werror -Wl,-z,now tests/charge.c -o tests/charge
+        python3 -u tests/cgroup.py "$aux" "$PWD/tests/charge"
+        umount "$aux"
+    fi
+    mount_cache "$aux"
+    python3 -u tests/detach.py "$aux"
 fi
 umount "$dir"
 rmmod evictfs

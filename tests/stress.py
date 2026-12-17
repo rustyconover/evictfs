@@ -1,5 +1,6 @@
 """Exercise reuse of the same names across concurrent eviction and publication."""
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import mmap
 import os
 import random
@@ -7,7 +8,7 @@ import sys
 import threading
 import time
 
-from common import build, publish, reclaim, stats
+from common import build, expect, publish, reclaim, stats
 
 os.chdir(sys.argv[1])
 seconds = int(sys.argv[2])
@@ -16,11 +17,12 @@ start = threading.Barrier(8, timeout=30)
 stop = threading.Event()
 keys = [str(k) for k in range(32)]
 size = 16384
+blocks = os.statvfs(".").f_blocks
 
 
 def writer(worker):
     rng = random.Random(worker)
-    published = 0
+    published = failures = 0
     start.wait()
     while not stop.is_set():
         name = rng.choice(keys)
@@ -40,9 +42,17 @@ def writer(worker):
                 continue
             published += 1
             assert os.pread(fd, size, 0) == data
+        except OSError as exc:
+            # A concurrent directory listing can temporarily block all victims.
+            if not blocks or exc.errno != errno.ENOSPC:
+                raise
+            expect(errno.ENOSPC, os.close, fd)
+            fd = None
+            failures += 1
         finally:
-            os.close(fd)
-    return published
+            if fd is not None:
+                os.close(fd)
+    return published, failures
 
 
 def reader(worker):
@@ -84,6 +94,8 @@ def monitor():
         assert st["bytes"] == size * st["files"]
         assert st["pinned_bytes"] == size * st["pinned_files"]
         assert st["files"] <= len(keys)
+        if blocks:
+            assert st["bytes"] <= 256 * 1024 and os.statvfs(".").f_bfree <= blocks
         stop.wait(0.002)
 
 
@@ -113,7 +125,11 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 reclaim()
 assert not os.listdir()
 st = stats()
-published = sum(w.result() for w in writers)
+published, failures = map(sum, zip(*(w.result() for w in writers)))
+if blocks:
+    assert st["quota_evictions"] > 0 and st["quota_failures"] == failures, st
+    fs = os.statvfs(".")
+    assert fs.f_bfree == fs.f_blocks
 hits, misses = map(sum, zip(*(r.result() for r in readers)))
 assert st["files"] == st["bytes"] == 0, st
 assert st["evictions"] == published > 0, (st, published)
