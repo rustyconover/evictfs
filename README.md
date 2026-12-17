@@ -22,6 +22,9 @@ make saturation # concurrent stress at the page and file limits
 make benchmark # run paired tmpfs comparisons and the shared-pressure test
 make diagnostic # build and boot a separate kernel with KASAN and lockdep
 make kcsan     # rebuild with KCSAN and lockdep instead of KASAN
+make x86       # cross-build and boot an x86-64 KASAN and lockdep kernel (no MEMCG)
+make dcache-control # boot the KCSAN kernel with a tmpfs-only workload, no module
+make soak      # three cgroups for 300 seconds, or SOAK_SECONDS=1800 make soak
 make stop      # release guest RAM
 ```
 
@@ -84,12 +87,16 @@ Truncating a builder or destroying an inode releases its reservation.
 Keep `size` below the memory available to the cache after accounting for
 the application's peak working set, directory and file metadata, xattrs
 and other workloads. Bound `max_files` and `max_dirs` too. Leave space for
-new allocations while old versions are pinned. The global shrinker has
-no per-cgroup policy. A container can hit its own memory limit before
-Linux requests global reclaim or the mount reaches its page quota.
+new allocations while old versions are pinned.
 
-During testing, a Python worker in a 16 MiB cgroup writing to a 24 MiB
-mount was killed on a userspace copy-on-write fault after file pages
+The shrinker is memcg- and NUMA-aware. Each idle file sits on a `list_lru`
+keyed by the memory cgroup and node that charged its pages. Reclaim inside
+a cgroup evicts that cgroup's idle files first and leaves other groups'
+files alone. Quota-driven eviction at the mount's `size` or `max_files`
+limits still uses the mount-wide LRU, regardless of cgroup.
+
+Before cgroup-aware reclaim, a Python worker in a 16 MiB cgroup writing
+to a 24 MiB mount was killed on a userspace copy-on-write fault after file pages
 consumed nearly the entire allowance. The isolated C test preallocates
 its userspace buffer outside the cgroup. It verifies a short write,
 sticky ENOMEM, rejected publication and quota recovery. That test cannot
@@ -145,6 +152,11 @@ The normal suite checks that freeze returns EOPNOTSUPP and that a mapping
 survives lazy unmount and reclaim. `make pressure` also writes 257 MiB
 through a 24 MiB cache inside a 64 MiB cgroup while holding one mapping.
 It checks memory.high events, quota turnover and the hard-limit case above.
+`make soak` runs three writers in separate 24 MiB cgroups against one
+128 MiB staging mount for `SOAK_SECONDS` (default 300). Each holds a
+mapping and reads its sibling's files. The test fails on any memory.max,
+OOM or quota event, checks every publication against evictions, and
+verifies all reservations return after the cgroups are removed.
 The NGINX test cycles distinct responses through a 4 MiB mount in flat and
 hashed layouts and checks the bytes and origin request count.
 
@@ -170,6 +182,20 @@ out. That implicates a shared VFS path. The exact RCU lookup report still
 needs review. A clean sampled run cannot rule out a race.
 
 ## Verification on ARM64
+
+A 30-minute `make soak` run on Linux 6.12.115 completed 15,216,283
+publications across three 24 MiB cgroups sharing a 128 MiB staging mount.
+Cgroup-local reclaim performed 15,216,263 evictions while each worker kept
+a mapping intact. No group reached memory.max or triggered the OOM killer,
+no quota eviction or failure occurred, and every reservation returned
+after teardown. The kernel log was clean.
+
+With cgroup-aware reclaim, a Python worker under a 16 MiB memory.max with
+no memory.high wrote 257 MiB through a 24 MiB mount. It reached the hard
+limit 19 times and reclaim resolved each one without an OOM kill. This is
+the layout that previously killed the worker. A single object larger than
+its cgroup still fails with ENOMEM, because a builder's pages cannot be
+evicted.
 
 A 60-second saturation run with capacity eviction on Linux 6.12.115
 completed 1,170,309 flat-cache publications with 916,045 quota evictions
@@ -220,14 +246,13 @@ in the stress suite to catch regressions.
 
 This is a cache for trusted VM experiments. Published files cannot be
 rewritten in place or moved individually. There are no symbolic links,
-additional hard links or per-cgroup policy. Only staging mounts allow
+additional hard links or per-cgroup quotas. Only staging mounts allow
 explicit file removal and replacement. Without limits, writers can exhaust
 RAM. The shrinker counts objects regardless of size. Pinned pages
 can outlive removal, so an eviction count does not measure physical memory freed.
 Publication still needs a review of long-lived external page pins and DMA.
 The tests are bounded. Further work includes review of the race report above,
-multi-day soaks, other kernels and architectures, concurrent cgroups, broader
-fault injection and maximum object sizes. Filesystem freeze is unsupported.
+multi-day soaks, other kernels, broader fault injection and maximum object sizes. Filesystem freeze is unsupported.
 
 ## Related work
 

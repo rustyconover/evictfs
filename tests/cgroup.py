@@ -45,35 +45,47 @@ def run(group):
     view.close()
 
 
-# Keep the supervisor outside the limit and remove only our own empty group.
-fill("foreign")
-group = Path(tempfile.mkdtemp(prefix="evictfs-", dir="/sys/fs/cgroup"))
-try:
-    (group / "memory.max").write_text(str(20 * mib))
-    (group / "memory.high").write_text(str(12 * mib))
-    pid = os.fork()
-    if not pid:
-        try:
-            run(group)
-        except BaseException:
-            import traceback
-            traceback.print_exc()
-            os._exit(1)
-        os._exit(0)
-    _, status = os.waitpid(pid, 0)
-    events = counters(group / "memory.events")
-    assert status == 0 and not any(events[k] for k in ("max", "oom", "oom_kill")), (status, events)
-    assert events["high"] > 0
-    print("PASS 257 MiB through 24 MiB cache in 20 MiB cgroup, pinned mapping intact", events)
-finally:
-    group.rmdir()
+def turnover(limit, high):
+    # Keep the supervisor outside the limit and remove only our own empty group.
+    fill("foreign")
+    group = Path(tempfile.mkdtemp(prefix="evictfs-", dir="/sys/fs/cgroup"))
+    try:
+        (group / "memory.max").write_text(str(limit * mib))
+        if high:
+            (group / "memory.high").write_text(str(high * mib))
+        pid = os.fork()
+        if not pid:
+            try:
+                run(group)
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                os._exit(1)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        events = counters(group / "memory.events")
+        assert status == 0 and not (events["oom"] or events["oom_kill"]), (status, events)
+        # Without memory.high, memory.max is the only reclaim trigger.
+        assert events["high"] > 0 if high else events["max"] > 0, events
+        if high:
+            assert not events["max"], events
+        print(f"PASS 257 MiB through 24 MiB cache in {limit} MiB cgroup "
+              f"(memory.high {high or 'unset'}), pinned mapping intact", events)
+    finally:
+        group.rmdir()
 
-# Cgroup teardown reparents its remaining objects. Reopen and close after
-# removal, then make sure global reclaim can find all of them.
-with open("pinned", "rb") as f:
-    assert f.read() == block
-reclaim()
-assert os.statvfs(".").f_bfree == 24 * mib // mmap.PAGESIZE
+    # Cgroup teardown reparents its remaining objects. Reopen and close after
+    # removal, then make sure global reclaim can find all of them.
+    with open("pinned", "rb") as f:
+        assert f.read() == block
+    reclaim()
+    assert os.statvfs(".").f_bfree == 24 * mib // mmap.PAGESIZE
+
+
+turnover(20, 12)
+# The tighter case: a Python worker below the mount ceiling with no soft
+# limit. Before memcg-aware reclaim this layout ended in an OOM kill.
+turnover(16, None)
 
 # Deliberately set memory.max below the mount ceiling. Preallocate the
 # userspace buffer outside the group so only the file charge hits that limit.
