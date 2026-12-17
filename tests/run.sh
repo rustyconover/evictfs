@@ -30,6 +30,15 @@ else
 fi
 if [[ $mode == soak ]]; then
     python3 -u tests/soak.py "$dir" "${2:-300}"
+elif [[ $mode == neighbors ]]; then
+    tdir=$(mktemp -d) rdir=$(mktemp -d) ddir=/var/tmp/evictfs-neighbors
+    mkdir -p "$ddir"
+    trap 'umount "$tdir" "$rdir" 2>/dev/null || true; rmdir "$tdir" "$rdir"; cleanup' EXIT
+    mount -t tmpfs -o size=1G none "$tdir"
+    mount -t ramfs none "$rdir"
+    umount "$dir"
+    mount -t evictfs -o nodev,nosuid,noexec,size=1G,max_files=1024 none "$dir"
+    python3 -u tests/neighbors.py "$dir" "$tdir" "$rdir" "$ddir"
 elif [[ $mode == edges ]]; then
     gcc -O2 -Wall -Wextra -Werror tests/pins.c -o tests/pins
     # Reads from this device return 'B' bytes about two seconds after submission.
