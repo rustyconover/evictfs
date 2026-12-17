@@ -15,11 +15,13 @@ Tested with Lima 2.3.0 and Debian Linux 6.12.115+deb13.1-cloud-arm64.
 make setup     # provision the guest and install matching Linux headers once
 make build     # build evictfs.ko in the guest
 make test      # build, load, mount, exercise, unmount and unload
-make pressure  # include memory pressure across subtrees
+make pressure  # guest-wide pressure and isolated cgroup v2 tests
 make apps      # run stock DuckDB cache_httpfs and NGINX in the guest
 make stress    # 30 seconds by default, or STRESS_SECONDS=300 make stress
+make saturation # concurrent stress at the page and file limits
 make benchmark # run paired tmpfs comparisons and the shared-pressure test
 make diagnostic # build and boot a separate kernel with KASAN and lockdep
+make kcsan     # rebuild with KCSAN and lockdep instead of KASAN
 make stop      # release guest RAM
 ```
 
@@ -27,7 +29,7 @@ Build and test targets restart a stopped VM. Run tests only in this disposable
 guest. They use guest root, load unsigned kernel code and request guest-wide
 slab reclaim with drop_caches=2. The pressure case separately creates 768
 idle 2 MiB files and grows an anonymous working set until Linux starts evicting
-objects. The exact number reclaimed varies. Only the diagnostic target builds a kernel.
+objects. The exact number reclaimed varies. Both sanitizer targets build a kernel.
 Run one target at a time. The regular targets use the same module and guest.
 
 ## Directories and publication
@@ -63,9 +65,12 @@ loading the module and creating the mountpoint.
 When a create would exceed `max_files`, or growth would exceed `size`, the
 caller tries to make room on that mount. It checks abandoned stages first,
 then idle published files in order of final close. Page requests skip empty
-files. The scan budget is the initial candidate count. The caller retries
-the reservation after each candidate. Slow scans serialize per mount and
-can add latency. Other operations may use newly released space first.
+files. Each pass checks at most its initial candidate count and retries
+the reservation after each candidate. After directory lock contention,
+a caller holding no parent lock can request one 50–100 µs sleep and one
+additional pass. Named creation skips this backoff. Slow scans serialize
+per mount and can add latency. Other operations may use newly released
+space first.
 
 Objects larger than the entire page budget fail without a page scan.
 Open files, mappings and live stages stay protected. Busy names, O_PATH
@@ -73,6 +78,23 @@ references and contended directory locks can prevent eviction. If the
 scan cannot free enough, the request returns ENOSPC. A failed fill can
 still evict other objects. Directory limits never trigger file eviction.
 Truncating a builder or destroying an inode releases its reservation.
+
+### Memory headroom
+
+Keep `size` below the memory available to the cache after accounting for
+the application's peak working set, directory and file metadata, xattrs
+and other workloads. Bound `max_files` and `max_dirs` too. Leave space for
+new allocations while old versions are pinned. The global shrinker has
+no per-cgroup policy. A container can hit its own memory limit before
+Linux requests global reclaim or the mount reaches its page quota.
+
+During testing, a Python worker in a 16 MiB cgroup writing to a 24 MiB
+mount was killed on a userspace copy-on-write fault after file pages
+consumed nearly the entire allowance. The isolated C test preallocates
+its userspace buffer outside the cgroup. It verifies a short write,
+sticky ENOMEM, rejected publication and quota recovery. That test cannot
+guarantee process survival. Keep the origin available and handle failed
+cache fills by bypassing the cache.
 
 See the [benchmark method and measurements](bench/README.md) and
 [interactive comparison](bench/results/comparison.html).
@@ -113,7 +135,18 @@ requests reclaim. Readers check the payload and inode identity across open and
 mmap. At the end, userspace operation counts must match filesystem statistics.
 A second mount cycles independently, then races cross-directory publication
 and reads against moving a subtree, removing empty directories and reclaim.
-The suite finishes with repeated module reloads.
+The suite finishes with repeated module reloads. `make saturation` runs the
+same jobs with a 256 KiB flat cache and a 12-file staging cache. It checks
+that quota evictions occur, sampled usage stays in bounds, all quota
+returns at teardown and rejected requests match the counters. Both stress targets accept
+`STRESS_SECONDS`.
+
+The normal suite checks that freeze returns EOPNOTSUPP and that a mapping
+survives lazy unmount and reclaim. `make pressure` also writes 257 MiB
+through a 24 MiB cache inside a 64 MiB cgroup while holding one mapping.
+It checks memory.high events, quota turnover and the hard-limit case above.
+The NGINX test cycles distinct responses through a 4 MiB mount in flat and
+hashed layouts and checks the bytes and origin request count.
 
 The diagnostic target downloads Debian Linux 6.12 sources in the guest and
 builds a minimal ARM64 kernel with generic KASAN, lockdep and DEBUG_VM. It
@@ -122,7 +155,29 @@ module lifetime, publication, mappings and concurrent reclaim independently of
 the Python suite. It does not change the normal guest kernel or bootloader.
 The guest retains build artifacts and the log in `~/evictfs-debug/console.log`.
 
+### Race diagnostics
+
+`make kcsan` switches the same guest source tree to KCSAN with the kernel's
+default report filters. Switching sanitizers takes a kernel rebuild.
+`KCSAN_UNFILTERED=1 make kcsan` disables the assumptions about aligned
+writes and value changes. Both modes fail on a reported race.
+
+A run without those filters on Linux 6.12.122 flagged a marked lookup read
+in `__d_lookup_rcu` racing the hash bucket unlock in `___d_drop` during
+shrinker eviction. A separate tmpfs-only guest without the module reported
+the same write instruction against `__d_lookup` before the control timed
+out. That implicates a shared VFS path. The exact RCU lookup report still
+needs review. A clean sampled run cannot rule out a race.
+
 ## Verification on ARM64
+
+A 60-second saturation run with capacity eviction on Linux 6.12.115
+completed 1,170,309 flat-cache publications with 916,045 quota evictions
+and 60 rejected page reservations. The staging workload completed
+1,738,239 publications across directories with 959,430 quota evictions
+and no rejected creates. Results vary with scheduling. A busy directory
+can still cause a transient ENOSPC. Both NGINX layouts passed 33 fills
+and 33 immediate hits apiece during turnover without explicit reclaim.
 
 With directory support, the 60-second stress test on Debian Linux
 6.12.115 completed 2,048,872 cross-directory publications, 2,969,429
@@ -170,9 +225,9 @@ explicit file removal and replacement. Without limits, writers can exhaust
 RAM. The shrinker counts objects regardless of size. Pinned pages
 can outlive removal, so an eviction count does not measure physical memory freed.
 Publication still needs a review of long-lived external page pins and DMA.
-The tests are bounded. Further work includes fault injection, KCSAN, longer
-soaks, more kernel versions, cgroup pressure, filesystem freeze and lazy
-unmount, and testing maximum object sizes before considering deployment.
+The tests are bounded. Further work includes review of the race report above,
+multi-day soaks, other kernels and architectures, concurrent cgroups, broader
+fault injection and maximum object sizes. Filesystem freeze is unsupported.
 
 ## Related work
 
