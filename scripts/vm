@@ -15,7 +15,7 @@ setup)
     guest bash -ec '
         sudo apt-get update
         sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential kmod python3 "linux-headers-$(uname -r)"
+            build-essential kmod python3 nfs-kernel-server "linux-headers-$(uname -r)"
     '
     ;;
 build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagnostic|kcsan|x86|dcache-control)

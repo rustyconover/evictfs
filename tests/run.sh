@@ -41,12 +41,36 @@ elif [[ $mode == neighbors ]]; then
     python3 -u tests/neighbors.py "$dir" "$tdir" "$rdir" "$ddir"
 elif [[ $mode == edges ]]; then
     gcc -O2 -Wall -Wextra -Werror tests/pins.c -o tests/pins
-    # Reads from this device return 'B' bytes about two seconds after submission.
-    modprobe brd rd_nr=1 rd_size=1024
-    trap 'dmsetup remove evictfs-delay 2>/dev/null || true; rmmod brd 2>/dev/null || true; cleanup' EXIT
+    # ram0 backs a raw delayed device. ram1 backs ext4 exported over NFS.
+    # Reads from either return 'B' bytes about two seconds after submission.
+    modprobe brd rd_nr=2 rd_size=16384
+    srv=$(mktemp -d) cli=$(mktemp -d)
+    edges_cleanup() {
+        if mountpoint -q "$cli"; then umount "$cli"; fi
+        exportfs -u "127.0.0.1:$srv" 2>/dev/null || true
+        if mountpoint -q "$srv"; then umount "$srv"; fi
+        dmsetup remove evictfs-nfsdisk 2>/dev/null || true
+        dmsetup remove evictfs-delay 2>/dev/null || true
+        rmmod brd 2>/dev/null || true
+        rmdir "$srv" "$cli"
+        cleanup
+    }
+    trap edges_cleanup EXIT
     head -c 1048576 /dev/zero | tr '\0' B >/dev/ram0
     echo "0 2048 delay /dev/ram0 0 2000" | dmsetup create evictfs-delay
-    tests/pins "$dir" /dev/mapper/evictfs-delay
+    echo "0 32768 delay /dev/ram1 0 0" | dmsetup create evictfs-nfsdisk
+    mkfs.ext4 -q /dev/mapper/evictfs-nfsdisk
+    mount /dev/mapper/evictfs-nfsdisk "$srv"
+    head -c 65536 /dev/zero | tr '\0' B >"$srv/src"
+    sync
+    exportfs -o rw,sync,no_root_squash,insecure,fsid=4242 "127.0.0.1:$srv"
+    mount -t nfs -o vers=4.2 "127.0.0.1:$srv" "$cli"
+    test -s "$cli/src"
+    # Delay only reads, and only after setup.
+    dmsetup suspend evictfs-nfsdisk
+    echo "0 32768 delay /dev/ram1 0 2000 /dev/ram1 0 0" | dmsetup reload evictfs-nfsdisk
+    dmsetup resume evictfs-nfsdisk
+    tests/pins "$dir" /dev/mapper/evictfs-delay "$cli/src" "$srv/src"
     umount "$dir"
     mount_cache "$dir"
     python3 -u tests/edges.py "$dir"

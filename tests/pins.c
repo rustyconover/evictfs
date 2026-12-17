@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Page pins across publication. Run as root in the test VM:
- *   pins MOUNT DELAYED_BLOCK_DEVICE
+ * Writes and references in flight across publication. Run as root in the VM:
+ *   pins MOUNT DELAYED_BLOCK_DEVICE [NFS_FILE NFS_SERVER_PATH]
  *
- * The block device must return 'B' bytes and delay reads by about two
- * seconds (dm-delay over brd). An O_DIRECT read pins the destination pages
- * until the device completes, independently of the VMA that supplied them.
+ * Both sources return 'B' bytes about two seconds after a read is issued.
+ * The block device is dm-delay over brd: an O_DIRECT read pins the builder
+ * pages. NFS_FILE is a loopback NFS mount of an ext4 file on dm-delay: an
+ * O_DIRECT read holds plain page references until the reply arrives.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -25,6 +26,8 @@
 #define CHECK(cond) do { if (!(cond)) { \
 	fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__, #cond, strerror(errno)); \
 	exit(1); } } while (0)
+
+static int failures;
 
 static int publish(int fd, const char *name)
 {
@@ -52,55 +55,126 @@ static char *builder(int *fd)
 	return p;
 }
 
-/* An in-flight device write must not land in a published object. */
-static void dma_across_publish(const char *dev)
+/*
+ * An in-flight write into a builder must not land in the published object.
+ * The source is a delayed block device (the read holds FOLL_PIN pins) or a
+ * delayed NFS file (the read holds plain page references). Publication must
+ * succeed and snapshot the data. The late write lands outside the object.
+ * A read-only mapping made before publication must see the snapshot too.
+ */
+static void write_across_publish(const char *src, const char *label, const char *server)
 {
 	aio_context_t ctx = 0;
 	struct iocb cb = { 0 }, *cbs[1] = { &cb };
 	struct io_event ev;
-	char check[LEN];
-	int fd, blk, ret, err, reader;
-	long ret2;
-	char *p = builder(&fd);
+	struct timespec now = { 0 };
+	char check[LEN], name[64];
+	int fd, in, ret, reader, rofd;
+	long got;
+	char *p = builder(&fd), *ro;
 
-	blk = open(dev, O_RDONLY | O_DIRECT);
-	CHECK(blk >= 0);
+	/* Map through a read-only open: a shared map of an O_RDWR fd may write. */
+	snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+	rofd = open(name, O_RDONLY);
+	CHECK(rofd >= 0);
+	ro = mmap(NULL, LEN, PROT_READ, MAP_SHARED, rofd, 0);
+	CHECK(ro != MAP_FAILED && all(ro, 'A', LEN));
+	close(rofd);
+	if (server) {
+		/* Make the NFS server read its disk, which dm-delay slows down. */
+		int s = open(server, O_RDONLY);
+
+		CHECK(s >= 0 && !posix_fadvise(s, 0, 0, POSIX_FADV_DONTNEED));
+		close(s);
+	}
+	in = open(src, O_RDONLY | O_DIRECT);
+	CHECK(in >= 0);
 	CHECK(!syscall(SYS_io_setup, 1, &ctx));
-	cb.aio_fildes = blk;
+	cb.aio_fildes = in;
 	cb.aio_lio_opcode = IOCB_CMD_PREAD;
 	cb.aio_buf = (unsigned long)p;
 	cb.aio_nbytes = LEN;
 	CHECK(syscall(SYS_io_submit, ctx, 1, cbs) == 1);
-	/* The read is now queued in dm-delay with p's pages pinned. */
 	CHECK(!munmap(p, LEN));
 	CHECK(!fsync(fd));
-	ret = publish(fd, "dma");
-	err = errno;
-	while ((ret2 = syscall(SYS_io_getevents, ctx, 1, 1, &ev, NULL)) < 0 && errno == EINTR)
+	snprintf(name, sizeof(name), "late-%s", label);
+	ret = publish(fd, name) ? errno : 0;
+	/* The race is only real if the write was still outstanding. */
+	CHECK(syscall(SYS_io_getevents, ctx, 0, 1, &ev, &now) == 0);
+	while ((got = syscall(SYS_io_getevents, ctx, 1, 1, &ev, NULL)) < 0 && errno == EINTR)
 		;
-	CHECK(ret2 == 1);
-	CHECK(ev.res == LEN);
+	CHECK(got == 1 && ev.res == LEN);
 	CHECK(!syscall(SYS_io_destroy, ctx));
-	if (!ret) {
-		reader = open("dma", O_RDONLY);
-		CHECK(reader >= 0 && pread(reader, check, LEN, 0) == LEN);
-		close(reader);
-		if (!all(check, 'A', LEN)) {
-			fprintf(stderr, "FAIL published object changed after publication (%s)\n",
-				all(check, 'B', LEN) ? "device data" : "mixed");
-			exit(1);
-		}
-		fprintf(stderr, "FAIL publication succeeded with a write pin outstanding\n");
-		exit(1);
+	close(in);
+	if (ret) {
+		fprintf(stderr, "FAIL %s: publication with a write in flight: %s\n",
+			label, strerror(ret));
+		failures++;
+		return;
 	}
-	CHECK(err == EBUSY);
-	/* The pin drops at completion, so the builder can publish its final data. */
-	CHECK(!publish(fd, "dma"));
-	CHECK(pread(fd, check, LEN, 0) == LEN && all(check, 'B', LEN));
+
+	reader = open(name, O_RDONLY);
+	CHECK(reader >= 0 && pread(reader, check, LEN, 0) == LEN);
+	close(reader);
+	if (!all(check, 'A', LEN)) {
+		fprintf(stderr, "FAIL %s: published object changed after publication (%s)\n",
+			label, all(check, 'B', LEN) ? "late write landed" : "mixed");
+		failures++;
+		return;
+	}
+	CHECK(pread(fd, check, LEN, 0) == LEN && all(check, 'A', LEN));
+	if (!all(ro, 'A', LEN)) {
+		fprintf(stderr, "FAIL %s: a read-only mapping saw the late write\n", label);
+		failures++;
+		return;
+	}
+	CHECK(!munmap(ro, LEN));
 	close(fd);
-	close(blk);
-	CHECK(!unlink("dma") || errno == EPERM);
-	puts("PASS in-flight O_DIRECT read into an unmapped builder blocks publication with EBUSY, retry after completion");
+	printf("PASS %s: publication with a direct read in flight snapshots the builder; "
+	       "the late write misses the object and its mappings\n", label);
+}
+
+/*
+ * Plain references from splice, vmsplice and sendfile do not write. They
+ * must not block publication or change what readers of the pipe receive.
+ */
+static void references_in_flight(void)
+{
+	char check[LEN];
+	int fd, p[2], size = LEN, reader;
+	loff_t off = 0;
+	char *map;
+	struct iovec iov;
+
+	/* Written with write(), spliced into a pipe that nobody drains yet. */
+	fd = open(".", O_TMPFILE | O_RDWR, 0600);
+	CHECK(fd >= 0);
+	memset(check, 'S', LEN);
+	CHECK(write(fd, check, LEN) == LEN);
+	CHECK(!pipe(p) && fcntl(p[1], F_SETPIPE_SZ, size) >= size);
+	CHECK(splice(fd, &off, p[1], NULL, LEN, 0) == LEN);
+	CHECK(!publish(fd, "spliced"));
+	close(fd);
+	CHECK(read(p[0], check, LEN) == LEN && all(check, 'S', LEN));
+	reader = open("spliced", O_RDONLY);
+	CHECK(reader >= 0 && pread(reader, check, LEN, 0) == LEN && all(check, 'S', LEN));
+	close(reader);
+
+	/* Filled through a shared mapping, then gifted by address. */
+	map = builder(&fd);
+	iov.iov_base = map;
+	iov.iov_len = LEN;
+	CHECK(vmsplice(p[1], &iov, 1, 0) == LEN);
+	CHECK(!munmap(map, LEN));
+	CHECK(!publish(fd, "vmspliced"));
+	close(fd);
+	CHECK(read(p[0], check, LEN) == LEN && all(check, 'A', LEN));
+	reader = open("vmspliced", O_RDONLY);
+	CHECK(reader >= 0 && pread(reader, check, LEN, 0) == LEN && all(check, 'A', LEN));
+	close(reader);
+	close(p[0]);
+	close(p[1]);
+	puts("PASS splice and vmsplice references in flight do not block publication");
 }
 
 static long ring_setup(struct io_uring_params *params)
@@ -123,13 +197,11 @@ static void fixed_buffers(void)
 	iov.iov_base = p;
 	ret = syscall(__NR_io_uring_register, ring, IORING_REGISTER_BUFFERS, &iov, 1);
 	if (!ret) {
-		/* Linux allowed it. Publication must then refuse until unregister. */
+		/* Linux allowed it. Publication must snapshot past the pin. */
 		CHECK(!munmap(p, LEN));
-		errno = 0;
-		CHECK(publish(fd, "ring") && errno == EBUSY);
-		CHECK(!syscall(__NR_io_uring_register, ring, IORING_UNREGISTER_BUFFERS, NULL, 0));
 		CHECK(!publish(fd, "ring"));
-		puts("PASS long-term fixed buffer on a builder blocks publication until unregistered");
+		CHECK(!syscall(__NR_io_uring_register, ring, IORING_UNREGISTER_BUFFERS, NULL, 0));
+		puts("PASS long-term fixed buffer on a builder does not block publication");
 	} else {
 		CHECK(errno == EFAULT || errno == EOPNOTSUPP);
 		printf("PASS kernel refuses a long-term writable pin of a builder mapping (%s)\n",
@@ -171,8 +243,11 @@ static void fixed_buffers(void)
 
 int main(int argc, char **argv)
 {
-	CHECK(argc == 3 && !chdir(argv[1]));
+	CHECK((argc == 3 || argc == 5) && !chdir(argv[1]));
 	fixed_buffers();
-	dma_across_publish(argv[2]);
-	return 0;
+	references_in_flight();
+	write_across_publish(argv[2], "block", NULL);
+	if (argc == 5)
+		write_across_publish(argv[3], "nfs", argv[4]);
+	return failures ? 1 : 0;
 }
