@@ -1,0 +1,142 @@
+#!/bin/bash
+# Minimal Debian 13 test VMs on a Linux KVM host (for example an EC2 metal
+# instance). Each VM boots the Debian cloud image, the same kernel family
+# as the Lima template used on macOS, with networking from passt and SSH
+# forwarded to a loopback port.
+#
+#   kvm create NAME [MEMORY_GIB [CPUS]]   create (default 3 GiB, 4 CPUs)
+#   kvm start NAME | stop NAME | destroy NAME
+#   kvm status NAME                       prints Running or Stopped
+#   kvm list
+#   kvm ssh NAME [COMMAND ARGS...]        argv is preserved
+set -euo pipefail
+root=${EVICTFS_KVM_DIR:-$HOME/.evictfs-kvm}
+arch=$(uname -m)
+case $arch in
+aarch64) deb=arm64 qemu=qemu-system-aarch64 machine=virt
+         firmware=/usr/share/edk2/aarch64/QEMU_EFI.fd ;;
+x86_64)  deb=amd64 qemu=qemu-system-x86_64 machine=q35
+         firmware=/usr/share/edk2/ovmf/OVMF_CODE.fd ;;
+*) echo "unsupported host architecture $arch" >&2; exit 1 ;;
+esac
+image=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-$deb.qcow2
+base=$root/debian-13-$deb.qcow2
+key=$root/id_ed25519
+
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+vmdir() { [[ $1 =~ ^[a-z0-9-]+$ ]] || { echo "bad VM name $1" >&2; exit 2; }; echo "$root/vms/$1"; }
+alive() { [[ -f $1 ]] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+prepare() {
+    mkdir -p "$root/vms"
+    [[ -f $key ]] || ssh-keygen -q -t ed25519 -N '' -f "$key"
+    if [[ ! -f $base ]]; then
+        curl -fsSL -o "$base.part" "$image"
+        mv "$base.part" "$base"
+    fi
+}
+
+create() {
+    local name=$1 mem=${2:-3} cpus=${3:-4} dir port
+    dir=$(vmdir "$name")
+    [[ ! -e $dir ]] || { echo "$name already exists" >&2; exit 1; }
+    prepare
+    mkdir -p "$dir/seed"
+    # Loopback SSH ports from 2201 upward, one per VM.
+    port=2201
+    while grep -qsx "$port" "$root"/vms/*/port; do port=$((port + 1)); done
+    echo "$port" >"$dir/port"
+    echo "$mem" >"$dir/memory"
+    echo "$cpus" >"$dir/cpus"
+    qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$dir/disk.qcow2" 16G
+    cat >"$dir/seed/meta-data" <<EOF
+instance-id: $name
+local-hostname: $name
+EOF
+    # Kernel updates mid-campaign change what is under test.
+    cat >"$dir/seed/user-data" <<EOF
+#cloud-config
+users:
+  - name: debian
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - $(cat "$key.pub")
+package_update: false
+package_upgrade: false
+runcmd:
+  - [systemctl, disable, --now, apt-daily.timer, apt-daily-upgrade.timer]
+  - [apt-get, purge, -y, unattended-upgrades]
+EOF
+    xorriso -as mkisofs -quiet -o "$dir/seed.iso" -V cidata -J -r "$dir/seed" 2>/dev/null
+    start "$name"
+}
+
+start() {
+    local dir port
+    dir=$(vmdir "$1")
+    [[ -d $dir ]] || { echo "no VM named $1" >&2; exit 1; }
+    alive "$dir/qemu.pid" && return
+    port=$(cat "$dir/port")
+    rm -f "$dir/passt.sock"
+    passt -q -t "127.0.0.1/$port:22" -u none -s "$dir/passt.sock" -P "$dir/passt.pid" 2>/dev/null
+    "$qemu" -name "$1" -machine "$machine" -accel kvm -cpu host \
+        -smp "$(cat "$dir/cpus")" -m "$(cat "$dir/memory")G" -bios "$firmware" \
+        -drive "if=virtio,file=$dir/disk.qcow2,cache=unsafe" \
+        -drive "if=virtio,file=$dir/seed.iso,format=raw,readonly=on" \
+        -netdev "stream,id=net0,server=off,addr.type=unix,addr.path=$dir/passt.sock" \
+        -device virtio-net-pci,netdev=net0 \
+        -display none -serial "file:$dir/console.log" \
+        -daemonize -pidfile "$dir/qemu.pid"
+    for _ in $(seq 180); do
+        guest_ssh "$1" true 2>/dev/null && {
+            guest_ssh "$1" cloud-init status --wait >/dev/null 2>&1 || true
+            return
+        }
+        sleep 1
+    done
+    echo "$1 did not come up; see $dir/console.log" >&2
+    exit 1
+}
+
+stop() {
+    local dir
+    dir=$(vmdir "$1")
+    if alive "$dir/qemu.pid"; then
+        guest_ssh "$1" sudo systemctl poweroff >/dev/null 2>&1 || true
+        for _ in $(seq 60); do alive "$dir/qemu.pid" || break; sleep 1; done
+        alive "$dir/qemu.pid" && kill "$(cat "$dir/qemu.pid")"
+    fi
+    alive "$dir/passt.pid" && kill "$(cat "$dir/passt.pid")"
+    rm -f "$dir/qemu.pid" "$dir/passt.pid"
+}
+
+guest_ssh() {
+    local name=$1 dir quoted=
+    shift
+    dir=$(vmdir "$name")
+    # ssh joins argv with spaces; quote it so the guest shell splits it back.
+    (($#)) && quoted=$(printf '%q ' "$@")
+    ssh -q -i "$key" -p "$(cat "$dir/port")" -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=5 debian@127.0.0.1 ${quoted:+"$quoted"}
+}
+
+cmd=${1:-}
+shift || usage
+case $cmd in
+create) (($# >= 1)) || usage; create "$@" ;;
+start) (($# == 1)) || usage; start "$1" ;;
+stop) (($# == 1)) || usage; stop "$1" ;;
+destroy) (($# == 1)) || usage; stop "$1"; rm -rf "$(vmdir "$1")" ;;
+status) (($# == 1)) || usage
+        if alive "$(vmdir "$1")/qemu.pid"; then echo Running; else echo Stopped; fi ;;
+list) for d in "$root"/vms/*/; do
+          [[ -d $d ]] || continue
+          n=$(basename "$d")
+          printf '%s\t%s\t%sG\t%s CPUs\tport %s\n' "$n" "$("$0" status "$n")" \
+              "$(cat "$d/memory")" "$(cat "$d/cpus")" "$(cat "$d/port")"
+      done ;;
+ssh) (($# >= 1)) || usage; guest_ssh "$@" ;;
+*) usage ;;
+esac

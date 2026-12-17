@@ -1,17 +1,58 @@
 #!/bin/bash
+# Runs the test targets in a Linux VM. By default the VM is the Lima VM
+# "evictfs" on this Mac. With EVICTFS_HOST=user@host the VM runs under KVM
+# on that Linux host instead, managed by scripts/kvm. EVICTFS_VM picks the
+# VM by name so several can run in parallel on one host.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+vm=${EVICTFS_VM:-evictfs}
+remote=${EVICTFS_HOST:-}
+kvm() {
+    ssh -o BatchMode=yes "$remote" bin/kvm "$(printf '%q ' "$@")"
+}
 guest() {
-    limactl shell --workdir=/ evictfs -- "$@"
+    if [[ -n $remote ]]; then
+        kvm ssh "$vm" "$@"
+    else
+        limactl shell --workdir=/ "$vm" -- "$@"
+    fi
+}
+vm_create() {
+    if [[ -n $remote ]]; then
+        ssh -o BatchMode=yes "$remote" 'mkdir -p bin'
+        # Replace atomically: other VMs may be running the old copy.
+        scp -q scripts/kvm "$remote:bin/kvm.$$"
+        ssh -o BatchMode=yes "$remote" "mv bin/kvm.$$ bin/kvm"
+        if [[ $(kvm status "$vm" 2>/dev/null) == Running ]]; then
+            return
+        elif ssh -o BatchMode=yes "$remote" "test -d .evictfs-kvm/vms/$vm"; then
+            kvm start "$vm"
+        else
+            kvm create "$vm" "${EVICTFS_VM_MEMORY:-3}" "${EVICTFS_VM_CPUS:-4}"
+        fi
+    elif ! limactl list --format '{{.Name}}' | grep -qx "$vm"; then
+        limactl start -y --name="$vm" --vm-type=vz --cpus=4 --memory=3 \
+            --disk=8 --mount-none --containerd=none template:debian-13
+    else
+        limactl start -y "$vm"
+    fi
+}
+vm_running() {
+    if [[ -n $remote ]]; then
+        [[ $(kvm status "$vm") == Running ]]
+    else
+        [[ $(limactl list --format '{{.Status}}' "$vm") == Running ]]
+    fi
+}
+vm_start() {
+    if [[ -n $remote ]]; then kvm start "$vm"; else limactl start -y "$vm"; fi
+}
+vm_stop() {
+    if [[ -n $remote ]]; then kvm stop "$vm"; else limactl stop "$vm"; fi
 }
 case ${1:-} in
 setup)
-    if ! limactl list --format '{{.Name}}' | grep -qx evictfs; then
-        limactl start -y --name=evictfs --vm-type=vz --cpus=4 --memory=3 \
-            --disk=8 --mount-none --containerd=none template:debian-13
-    else
-        limactl start -y evictfs
-    fi
+    vm_create
     guest bash -ec '
         sudo apt-get update
         sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -19,9 +60,7 @@ setup)
     '
     ;;
 build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagnostic|kcsan|x86|dcache-control)
-    if [[ $(limactl list --format '{{.Status}}' evictfs) != Running ]]; then
-        limactl start -y evictfs
-    fi
+    vm_running || vm_start
     # Keep build output and all privileged operations in the Linux guest.
     guest sh -ec 'mkdir -p "$HOME/evictfs"'
     COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c tests bench/*.c bench/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -xf -'
@@ -51,5 +90,8 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagno
         guest bash -ec 'cd "$HOME/evictfs"; sudo bash tests/run.sh "$1" "$2"' -- "$1" "${STRESS_SECONDS:-30}"
     fi
     ;;
-*) echo 'usage: scripts/vm setup|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
+stop)
+    vm_stop
+    ;;
+*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
 esac

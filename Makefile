@@ -5,5 +5,5 @@ else
 setup build test pressure stress saturation soak edges neighbors benchmark apps diagnostic kcsan x86 dcache-control:
 	./scripts/vm $@
 stop:
-	limactl stop evictfs
+	./scripts/vm stop
 endif

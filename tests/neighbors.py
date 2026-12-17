@@ -76,12 +76,48 @@ def check_plain(digests):
             assert hashlib.sha256(f.read()).digest() == digest, path
 
 
+VMSTAT_KEYS = ("allocstall_normal", "allocstall_movable", "pgscan_direct",
+               "pgsteal_direct", "pgscan_kswapd", "pgsteal_kswapd",
+               "compact_stall", "compact_fail", "compact_success",
+               "pgalloc_normal", "drop_slab")
+
+
+def vmstat():
+    return {k: int(v) for k, v in
+            (line.split() for line in Path("/proc/vmstat").read_text().splitlines())}
+
+
+def explain_short_write(i, done, before):
+    """Print what the allocator saw when a fill write came back short."""
+    m = meminfo()
+    after = vmstat()
+    print(f"SHORT WRITE object {i}: {done} of {OBJ} bytes", flush=True)
+    print("  meminfo MiB: " + ", ".join(
+        f"{k} {m[k]}" for k in ("MemTotal", "MemFree", "MemAvailable", "Cached",
+                                "Unevictable", "Shmem", "AnonPages", "Slab",
+                                "SUnreclaim", "PageTables", "Dirty", "Writeback")))
+    print("  vmstat delta during fill: " + ", ".join(
+        f"{k} {after.get(k, 0) - before.get(k, 0)}" for k in VMSTAT_KEYS))
+    print("  watermarks: " + " ".join(
+        line.strip() for line in Path("/proc/zoneinfo").read_text().splitlines()
+        if line.strip().startswith(("Node", "pages free", "min ", "low ", "high "))))
+    print("  buddyinfo: " + Path("/proc/buddyinfo").read_text().replace("\n", " | "))
+    print(f"  evictfs: {evictfs_stats()}", flush=True)
+
+
 def fill_evictfs(count, prefix):
     os.chdir(evictfs)
     block = b"e" * OBJ
+    before = vmstat()
     for i in range(count):
         fd = build()
-        assert os.write(fd, block) == OBJ
+        try:
+            done = os.write(fd, block)
+        except OSError as e:
+            done = f"-{e.strerror}"
+        if done != OBJ:
+            explain_short_write(i, done, before)
+            raise AssertionError(f"short write {done} of {OBJ} filling object {i}")
         publish(fd, f"{prefix}{i}")
         os.close(fd)
 
