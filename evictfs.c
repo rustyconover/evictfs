@@ -4,6 +4,7 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/list_lru.h>
+#include <linux/memcontrol.h>
 #include <linux/swap.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -1142,35 +1143,89 @@ static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
 }
 
 /*
- * Memcg reclaim never credits shrinker progress, so with no other reclaimable
- * memory it lowers priority to zero and asks for every object. reclaim_state
- * still accumulates what the pass freed, so stop once that covers a batch.
- * The charge path then sees the uncharged margin and retries. Global reclaim
- * resets the counter after each node pass.
+ * Reclaim on behalf of a memory cgroup limit, rather than for the whole
+ * machine. The shrinker cannot see which kind of reclaim called it, but a
+ * cgroup limit only triggers reclaim when the group or an ancestor is at its
+ * memory.max or memory.high. Global reclaim iterates the same groups while
+ * they are well below their limits.
+ */
+static bool cache_memcg_limited(struct mem_cgroup *memcg)
+{
+#ifdef CONFIG_MEMCG
+	for (; memcg && parent_mem_cgroup(memcg); memcg = parent_mem_cgroup(memcg)) {
+		unsigned long usage = page_counter_read(&memcg->memory) + MEMCG_CHARGE_BATCH;
+
+		if (usage >= READ_ONCE(memcg->memory.max) ||
+		    usage >= READ_ONCE(memcg->memory.high))
+			return true;
+	}
+#endif
+	return false;
+}
+
+/*
+ * True while no zone of the node has free pages above its high watermark,
+ * counting watermark boost and the reserve kept for the highest zone's
+ * allocations. This mirrors kswapd's balance test and the allocator's OOM
+ * retry check, which accept the node as soon as one eligible zone passes.
+ * Pages still on per-CPU free lists are not counted, so this errs towards
+ * freeing a little more.
+ */
+static bool cache_node_short(int nid)
+{
+	pg_data_t *pgdat = NODE_DATA(nid);
+	int i, top = -1;
+
+	for (i = 0; i < MAX_NR_ZONES; i++)
+		if (managed_zone(&pgdat->node_zones[i]))
+			top = i;
+	for (i = 0; i <= top; i++) {
+		struct zone *zone = &pgdat->node_zones[i];
+
+		if (managed_zone(zone) &&
+		    zone_page_state(zone, NR_FREE_PAGES) >=
+		    high_wmark_pages(zone) + zone->lowmem_reserve[top])
+			return false;
+	}
+	return top >= 0;
+}
+
+/*
+ * Decide when one reclaim pass has taken enough.
  *
- * kswapd only does global reclaim and needs a larger budget. Limited to one
- * batch, it freed about 128 pages per node pass. Small objects then could
- * not keep up with a fast allocator. Free pages fell below the min watermark,
- * and the OOM retry check ignores memory a shrinker could free, so the
- * allocator OOM-killed with gigabytes of idle objects left.
+ * Memcg limit reclaim never credits shrinker progress, so with no other
+ * reclaimable memory it lowers priority to zero and asks for every object.
+ * reclaim_state still accumulates what the whole invocation freed, so stop
+ * once that covers a batch. The charge path then sees the uncharged margin
+ * and retries.
  *
- * Unlimited, kswapd emptied the cache instead. It lowers its priority while
- * it scans few LRU pages, which is always true when the rest of memory is
- * unevictable or anonymous without swap. At priority zero it asks for every
- * object in one pass. Let each kswapd node pass free a 32nd of the idle
- * data. kswapd checks the node's watermarks between passes, so a large
- * shortfall still gets several passes, but none can empty the cache.
+ * Global reclaim resets reclaim_state after each node pass and must restore
+ * the node's watermarks within that pass. The allocator's OOM retry check
+ * counts only free and LRU pages, never what a shrinker could free. When
+ * evictfs freed one batch per pass, a fast allocator stayed below the min
+ * watermark and was OOM-killed with gigabytes of idle objects left. So keep
+ * freeing while the node is short.
+ *
+ * Unbounded, global reclaim emptied the cache instead. kswapd lowers its
+ * priority while it scans few LRU pages, which is always true when the rest
+ * of memory is unevictable or anonymous without swap, and at priority zero
+ * asks for every object. Stop once the node is balanced, and never take more
+ * than a 32nd of the idle data in one pass.
  */
 static bool cache_scan_done(struct cache *c, struct shrink_control *sc)
 {
-	unsigned long limit = sc->nr_to_scan;
+	unsigned long reclaimed, cap;
 
 	if (!current->reclaim_state)
 		return false;
-	if (current_is_kswapd())
-		limit = max_t(unsigned long, limit,
-			      (READ_ONCE(c->stats.idle_bytes) >> PAGE_SHIFT) / 32);
-	return current->reclaim_state->reclaimed >= limit;
+	reclaimed = current->reclaim_state->reclaimed;
+	if (reclaimed < sc->nr_to_scan)
+		return false;
+	if (!current_is_kswapd() && cache_memcg_limited(sc->memcg))
+		return true;
+	cap = max_t(unsigned long, sc->nr_to_scan,
+		    (READ_ONCE(c->stats.idle_bytes) >> PAGE_SHIFT) / 32);
+	return reclaimed >= cap || !cache_node_short(sc->nid);
 }
 
 static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
@@ -1197,7 +1252,8 @@ static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 	budget = list_lru_shrink_count(&c->pressure, sc);
 	if (!budget)
 		return SHRINK_STOP;
-	for (i = 0; i < budget && freed < sc->nr_to_scan && !cache_scan_done(c, sc); i++) {
+	for (i = 0; i < budget && !cache_scan_done(c, sc) &&
+		    (current->reclaim_state || freed < sc->nr_to_scan); i++) {
 		pages = 0;
 		if (cache_reclaim_one(c, false, NULL, VM_SCAN, sc, &pages) == CACHE_REMOVED) {
 			/*
