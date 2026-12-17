@@ -250,31 +250,41 @@ if os.environ.get("PRESSURE") == "1":
     with open("/proc/meminfo") as info:
         total_kib = int(info.readline().split()[1])
     assert 2 * 1024**2 < total_kib < 4 * 1024**2, "expected the 3 GiB guest"
+    # Interleave cache ages across subtrees to check the mount-wide LRU.
+    buckets = ["left/objects", "right/objects"]
+    for bucket in buckets:
+        os.makedirs(bucket)
     pinned = build()
     os.write(pinned, payload)
-    publish(pinned, "pinned")
+    publish(pinned, "left/objects/pinned")
     for i in range(768):
         fd = build()
         assert os.write(fd, payload * 2) == 2 * len(payload)
-        publish(fd, f"idle-{i}")
+        publish(fd, f"{buckets[i % 2]}/idle-{i}")
         os.close(fd)
     # Touch the oldest name and move it behind all the other idle files.
-    os.close(os.open("idle-0", os.O_RDONLY))
+    os.close(os.open("left/objects/idle-0", os.O_RDONLY))
     before = stats()
     assert before["idle_files"] == 768 and before["pinned_files"] == 1
     chunks = []
     for i in range(total_kib * 3 // (5 * 16384)):
         chunks.append(bytearray(16 * 1024**2))
-        if len(os.listdir()) < 769:
+        if stats()["files"] < 769:
             break
     chunks.clear()
     after = stats()
     assert after["evictions"] > before["evictions"] and after["scans"] > before["scans"]
     assert after["pinned_bytes"] == len(payload)
-    names = os.listdir()
+    assert after["dirs"] == 4
+    names = {name for bucket in buckets for name in os.listdir(bucket)}
     assert "pinned" in names and len(names) < 769, len(names)
     if len(names) > 1:
         assert "idle-0" in names and "idle-1" not in names
     assert os.pread(pinned, len(payload), 0) == payload
     os.close(pinned)
     print(f"PASS memory pressure evicted {769 - len(names)} / 768 idle objects")
+    # Reclaim deliberately leaves the hierarchy for the application.
+    reclaim()
+    for bucket in buckets:
+        os.removedirs(bucket)
+    assert stats()["dirs"] == 0 and not os.listdir()

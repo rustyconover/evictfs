@@ -64,8 +64,11 @@ def query(server, settings):
 
 
 def evict():
+    # The same directories must survive, even with no cached files left.
+    dirs = {p: p.stat().st_ino for p in Path(".").rglob("*") if p.is_dir()}
     subprocess.run(["sudo", "sh", "-c", "echo 2 > /proc/sys/vm/drop_caches"], check=True)
-    assert not os.listdir() and stats()["bytes"] == 0
+    assert stats()["bytes"] == 0 and stats()["files"] == 0
+    assert {p: p.stat().st_ino for p in Path(".").rglob("*")} == dirs
 
 
 def duckdb(server):
@@ -89,7 +92,9 @@ def duckdb(server):
         print(f"PASS DuckDB cache_httpfs ({mode}) GETs cold={cold} warm={warm} refill={refill}")
 
 
-def nginx(server):
+def nginx(server, levels):
+    server.requests.clear()
+    previous_evictions = stats()["evictions"]
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -107,7 +112,7 @@ def nginx(server):
                 fastcgi_temp_path fastcgi;
                 uwsgi_temp_path uwsgi;
                 scgi_temp_path scgi;
-                proxy_cache_path {mount} keys_zone=demo:1m use_temp_path=off;
+                proxy_cache_path {mount} {levels} keys_zone=demo:1m use_temp_path=off;
                 server {{
                     listen 127.0.0.1:{port};
                     location / {{
@@ -136,9 +141,17 @@ def nginx(server):
                 assert response.status == 200 and response.read() == payload
                 assert response.getheader("X-Cache") == expected, response.getheaders()
                 conn.close()
+                files = [p for p in Path(".").rglob("*") if p.is_file()]
+                assert len(files) == 1, files
+                cached = files[0]
+                if levels:
+                    key = cached.name
+                    assert cached.parts == (key[-1], key[-3:-1], key), cached
+                else:
+                    assert len(cached.parts) == 1, cached
             assert len(server.requests) == 2, server.requests
-            assert stats()["evictions"] >= 1
-            print("PASS NGINX MISS, HIT, eviction, MISS, HIT with two origin GETs")
+            assert stats()["evictions"] == previous_evictions + 1
+            print(f"PASS NGINX {levels or 'flat'} MISS, HIT, eviction, MISS, HIT with two origin GETs")
         finally:
             proc.terminate()
             proc.wait(timeout=10)
@@ -152,7 +165,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
         if Path(cli).name == "duckdb":
             duckdb(server)
         else:
-            nginx(server)
+            nginx(server, "")
+            evict()
+            nginx(server, "levels=1:2")
     finally:
         server.shutdown()
         thread.join()

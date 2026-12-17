@@ -41,7 +41,14 @@ PY
         umount "$aux"
         mount_cache "$aux"
     done
-    wait "$worker"
+    umount "$aux"
+    mount -t evictfs -o nodev,nosuid,noexec,staging_suffix=.tmp,max_dirs=16 none "$aux"
+    python3 -u tests/tree_stress.py "$aux" "${2:-30}" &
+    tree_worker=$!
+    rc=0
+    wait "$worker" || rc=$?
+    wait "$tree_worker" || rc=$?
+    if ((rc)); then exit "$rc"; fi
     umount "$aux"
     echo "PASS 25 parallel mount/unmount cycles and per-mount isolation"
 else
