@@ -63,11 +63,11 @@ setup)
             build-essential kmod python3 nfs-kernel-server "linux-headers-$(uname -r)"
     '
     ;;
-build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagnostic|kcsan|x86|dcache-control)
+build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|apps|diagnostic|kcsan|x86|dcache-control)
     vm_running || vm_start
     # Keep build output and all privileged operations in the Linux guest.
     guest sh -ec 'mkdir -p "$HOME/evictfs"'
-    COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c tests bench/*.c bench/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -xf -'
+    COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c tests bench/*.c bench/*.py bench/sidebyside/*.c bench/sidebyside/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -xf -'
     if [[ $1 == diagnostic || $1 == kcsan || $1 == x86 || $1 == dcache-control ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; bash tests/diagnostic.sh "$@"' -- "$1" "${KCSAN_UNFILTERED:-0}" "${KCSAN_COLLECT:-0}" "${KCSAN_SKIP_WATCH:-}"
         exit
@@ -88,6 +88,13 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagno
         guest sh -ec 'cat "$HOME/evictfs/bench/append.csv"' > bench/results/append.csv
         python3 bench/report.py
         cat bench/results/pressure.csv
+    elif [[ $1 == sidebyside ]]; then
+        # SBS_CONFIG: evictfs, tmpfs-psi or tmpfs-static. SBS_QUICK=1 shortens the run.
+        out="bench/results/sidebyside/$vm"
+        mkdir -p "$out"
+        guest bash -ec 'cd "$HOME/evictfs"; sudo rm -rf "/var/tmp/sbs/$1"
+            sudo env SBS_QUICK="$2" python3 bench/sidebyside/run.py "$1" "/var/tmp/sbs/$1" >&2
+            sudo tar -C /var/tmp/sbs -cf - "$1"' -- "${SBS_CONFIG:?}" "${SBS_QUICK:-}" | tar -C "$out" -xf -
     elif [[ $1 == soak ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; sudo bash tests/run.sh soak "$1"' -- "${SOAK_SECONDS:-300}"
     elif [[ $1 != build ]]; then
@@ -97,5 +104,5 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagno
 stop)
     vm_stop
     ;;
-*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|apps|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
+*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|apps|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
 esac

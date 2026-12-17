@@ -1141,6 +1141,38 @@ static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
 	return items * min_t(u64, mean, ULONG_MAX / items);
 }
 
+/*
+ * Memcg reclaim never credits shrinker progress, so with no other reclaimable
+ * memory it lowers priority to zero and asks for every object. reclaim_state
+ * still accumulates what the pass freed, so stop once that covers a batch.
+ * The charge path then sees the uncharged margin and retries. Global reclaim
+ * resets the counter after each node pass.
+ *
+ * kswapd only does global reclaim and needs a larger budget. Limited to one
+ * batch, it freed about 128 pages per node pass. Small objects then could
+ * not keep up with a fast allocator. Free pages fell below the min watermark,
+ * and the OOM retry check ignores memory a shrinker could free, so the
+ * allocator OOM-killed with gigabytes of idle objects left.
+ *
+ * Unlimited, kswapd emptied the cache instead. It lowers its priority while
+ * it scans few LRU pages, which is always true when the rest of memory is
+ * unevictable or anonymous without swap. At priority zero it asks for every
+ * object in one pass. Let each kswapd node pass free a 32nd of the idle
+ * data. kswapd checks the node's watermarks between passes, so a large
+ * shortfall still gets several passes, but none can empty the cache.
+ */
+static bool cache_scan_done(struct cache *c, struct shrink_control *sc)
+{
+	unsigned long limit = sc->nr_to_scan;
+
+	if (!current->reclaim_state)
+		return false;
+	if (current_is_kswapd())
+		limit = max_t(unsigned long, limit,
+			      (READ_ONCE(c->stats.idle_bytes) >> PAGE_SHIFT) / 32);
+	return current->reclaim_state->reclaimed >= limit;
+}
+
 static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 {
 	struct cache *c = s->private_data;
@@ -1148,24 +1180,24 @@ static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 
 	if (!(sc->gfp_mask & __GFP_FS))
 		return SHRINK_STOP;
+	/*
+	 * Decline the batch instead of stopping. SHRINK_STOP defers the unscanned
+	 * remainder to the next caller. A run of declined direct-reclaim batches
+	 * then reached kswapd as one backlog and evicted nearly the whole cache
+	 * in a second.
+	 */
+	sc->nr_scanned = sc->nr_to_scan;
+	if (cache_scan_done(c, sc))
+		return 0;
 
 	spin_lock(&c->lock);
 	c->stats.scans++;
 	spin_unlock(&c->lock);
 	/* Visit each candidate at most once per call. */
 	budget = list_lru_shrink_count(&c->pressure, sc);
-	for (i = 0; i < budget && freed < sc->nr_to_scan; i++) {
-		/*
-		 * Memcg reclaim never credits shrinker progress, so with no
-		 * other reclaimable memory it lowers priority to zero and asks
-		 * for every object. reclaim_state still accumulates what this
-		 * pass freed. Stop once that covers a batch. The charge path
-		 * then sees the uncharged margin and retries. Global reclaim
-		 * resets the counter after each node pass.
-		 */
-		if (current->reclaim_state &&
-		    current->reclaim_state->reclaimed >= sc->nr_to_scan)
-			break;
+	if (!budget)
+		return SHRINK_STOP;
+	for (i = 0; i < budget && freed < sc->nr_to_scan && !cache_scan_done(c, sc); i++) {
 		pages = 0;
 		if (cache_reclaim_one(c, false, NULL, VM_SCAN, sc, &pages) == CACHE_REMOVED) {
 			/*
@@ -1180,8 +1212,7 @@ static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 		}
 		cond_resched();
 	}
-	sc->nr_scanned = sc->nr_to_scan;
-	return i ? freed : SHRINK_STOP;
+	return freed;
 }
 
 static void cache_evict_inode(struct inode *inode)
