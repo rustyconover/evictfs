@@ -19,14 +19,18 @@ start=$(date "+%F %T")
 insmod ./evictfs.ko
 loaded=1
 tree_limit=
-if [[ $mode == saturation ]]; then
+if [[ $mode == soak ]]; then
+    mount -t evictfs -o nodev,nosuid,noexec,staging_suffix=.tmp,size=128M,max_files=256,max_dirs=8 none "$dir"
+elif [[ $mode == saturation ]]; then
     mode=stress
     tree_limit=,max_files=12
     mount -t evictfs -o nodev,nosuid,noexec,size=256K none "$dir"
 else
     mount_cache "$dir"
 fi
-if [[ $mode == stress ]]; then
+if [[ $mode == soak ]]; then
+    python3 -u tests/soak.py "$dir" "${2:-300}"
+elif [[ $mode == stress ]]; then
     mount_cache "$aux"
     # Keep a second cache alive while the first one churns.
     python3 -u tests/stress.py "$dir" "${2:-30}" &

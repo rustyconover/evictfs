@@ -18,7 +18,7 @@ setup)
             build-essential kmod python3 "linux-headers-$(uname -r)"
     '
     ;;
-build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan|x86|dcache-control)
+build|test|pressure|stress|saturation|soak|benchmark|apps|diagnostic|kcsan|x86|dcache-control)
     if [[ $(limactl list --format '{{.Status}}' evictfs) != Running ]]; then
         limactl start -y evictfs
     fi
@@ -45,9 +45,11 @@ build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan|x86|dcache
         guest sh -ec 'cat "$HOME/evictfs/bench/append.csv"' > bench/results/append.csv
         python3 bench/report.py
         cat bench/results/pressure.csv
+    elif [[ $1 == soak ]]; then
+        guest bash -ec 'cd "$HOME/evictfs"; sudo bash tests/run.sh soak "$1"' -- "${SOAK_SECONDS:-300}"
     elif [[ $1 != build ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; sudo bash tests/run.sh "$1" "$2"' -- "$1" "${STRESS_SECONDS:-30}"
     fi
     ;;
-*) echo 'usage: scripts/vm setup|build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
+*) echo 'usage: scripts/vm setup|build|test|pressure|stress|saturation|soak|benchmark|apps|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
 esac
