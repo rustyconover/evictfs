@@ -263,6 +263,13 @@ if os.environ.get("PRESSURE") == "1":
         publish(fd, f"{buckets[i % 2]}/idle-{i}")
         os.close(fd)
     # Touch the oldest name and move it behind all the other idle files.
+    if not os.path.exists("left/objects/idle-0"):
+        info = {line.split(":")[0]: int(line.split()[1]) // 1024
+                for line in open("/proc/meminfo")}
+        print("FILL EVICTED idle-0; meminfo MiB:", {k: info[k] for k in (
+            "MemTotal", "MemFree", "MemAvailable", "Cached", "Unevictable",
+            "AnonPages", "Slab", "SUnreclaim", "KReclaimable", "Percpu",
+            "VmallocUsed", "PageTables")}, "stats:", stats(), flush=True)
     os.close(os.open("left/objects/idle-0", os.O_RDONLY))
     before = stats()
     assert before["idle_files"] == 768 and before["pinned_files"] == 1

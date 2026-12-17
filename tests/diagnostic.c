@@ -310,11 +310,16 @@ static void snapshot_publication(void)
 	fd = open("/cache", O_TMPFILE | O_RDWR, 0600);
 	CHECK(fd >= 0 && write(fd, data, sizeof(data)) == sizeof(data));
 	CHECK(splice(fd, &off, pipefd[1], NULL, sizeof(data), 0) == sizeof(data));
+	/*
+	 * Fail only the 64 KiB copy. Slab and dentry allocations stay below
+	 * order 4 and would otherwise absorb a single injected failure.
+	 */
 	setting(FAIL_ALLOC "task-filter", "Y");
-	setting(FAIL_ALLOC "min-order", "0");
-	setting(FAIL_ALLOC "times", "1");
+	setting(FAIL_ALLOC "min-order", "4");
+	setting(FAIL_ALLOC "times", "-1");
 	setting(FAIL_ALLOC "probability", "100");
 	CHECK(inject_linkat(fd, "/cache/spliced") == -1 && errno == ENOMEM);
+	setting(FAIL_ALLOC "min-order", "0");
 	setting(FAIL_ALLOC "probability", "0");
 	/* A failed publication leaves a writable builder. */
 	p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

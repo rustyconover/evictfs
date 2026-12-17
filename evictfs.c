@@ -474,7 +474,7 @@ static struct inode *cache_new_inode(struct mnt_idmap *idmap, struct inode *dir,
 		return ERR_PTR(-ENOMEM);
 	/* Preallocate the memcg sublist before any non-sleeping LRU update. */
 	obj = kmem_cache_alloc_lru(object_cache, &c->pressure,
-				   GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY);
+				   GFP_KERNEL | __GFP_ZERO | __GFP_RETRY_MAYFAIL);
 	if (!obj) {
 		iput(inode);
 		return ERR_PTR(-ENOMEM);
@@ -496,8 +496,13 @@ static struct inode *cache_new_inode(struct mnt_idmap *idmap, struct inode *dir,
 	inode->i_fop = &object_fops;
 	inode->i_mapping->a_ops = &cache_aops;
 	mapping_set_folio_order_range(inode->i_mapping, 0, get_order(SZ_64K));
-	/* Prefer failing a cache fill to provoking OOM for a data page. */
-	mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER | __GFP_NORETRY |
+	/*
+	 * Prefer failing a cache fill to provoking OOM for a data page, but
+	 * keep reclaiming while it makes progress. __GFP_NORETRY gave up after
+	 * one direct reclaim pass and failed fills with plenty reclaimable
+	 * whenever a fast writer outran kswapd.
+	 */
+	mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER | __GFP_RETRY_MAYFAIL |
 			     __GFP_NOWARN);
 	mapping_set_unevictable(inode->i_mapping);
 	return inode;
@@ -552,7 +557,7 @@ static int cache_replace_folio(struct address_space *mapping, struct folio *old)
 	long nr = folio_nr_pages(old);
 	struct folio *new;
 
-	new = folio_alloc(mapping_gfp_mask(mapping) & ~__GFP_NORETRY,
+	new = folio_alloc(mapping_gfp_mask(mapping),
 			  folio_order(old));
 	if (!new)
 		return -ENOMEM;

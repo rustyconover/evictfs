@@ -7,8 +7,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 vm=${EVICTFS_VM:-evictfs}
 remote=${EVICTFS_HOST:-}
+# Share one connection per host: parallel runs otherwise trip sshd's
+# MaxStartups limit and fail with "Connection reset".
+rssh() {
+    ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=600 \
+        -o ControlPath="$HOME/.ssh/evictfs-%C" "$remote" "$@"
+}
 kvm() {
-    ssh -o BatchMode=yes "$remote" bin/kvm "$(printf '%q ' "$@")"
+    rssh bin/kvm "$(printf '%q ' "$@")"
 }
 guest() {
     if [[ -n $remote ]]; then
@@ -19,13 +25,11 @@ guest() {
 }
 vm_create() {
     if [[ -n $remote ]]; then
-        ssh -o BatchMode=yes "$remote" 'mkdir -p bin'
         # Replace atomically: other VMs may be running the old copy.
-        scp -q scripts/kvm "$remote:bin/kvm.$$"
-        ssh -o BatchMode=yes "$remote" "mv bin/kvm.$$ bin/kvm"
+        rssh "mkdir -p bin && cat > bin/kvm.$$ && chmod +x bin/kvm.$$ && mv bin/kvm.$$ bin/kvm" < scripts/kvm
         if [[ $(kvm status "$vm" 2>/dev/null) == Running ]]; then
             return
-        elif ssh -o BatchMode=yes "$remote" "test -d .evictfs-kvm/vms/$vm"; then
+        elif rssh "test -d .evictfs-kvm/vms/$vm"; then
             kvm start "$vm"
         else
             kvm create "$vm" "${EVICTFS_VM_MEMORY:-3}" "${EVICTFS_VM_CPUS:-4}"

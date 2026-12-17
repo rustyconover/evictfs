@@ -223,12 +223,17 @@ fd = build()
 assert os.write(fd, pin_data) == len(pin_data)
 publish(fd, "open")
 held = fd  # keep this description open for the whole phase
-assert evictfs_stats()["files"] == IDLE + 2
+# Setup alone fills most of the guest, so kswapd may already have evicted a
+# few idle objects. That is correct behaviour; measure from what is left.
+idle = evictfs_stats()["files"] - 2
+assert idle >= IDLE * 3 // 4, f"setup already evicted {IDLE - idle} of {IDLE} idle objects"
+if idle < IDLE:
+    print(f"  note: kswapd evicted {IDLE - idle} idle objects during setup")
 
 start = meminfo()
 # Only reachable if evictfs returns about three quarters of its idle data.
-target = (start["MemAvailable"] + IDLE * OBJ // MIB * 3 // 4) * MIB
-print(f"phase 1: tmpfs 256 MiB, ramfs 256 MiB, evictfs {IDLE * OBJ // MIB} MiB idle + 32 MiB "
+target = (start["MemAvailable"] + idle * OBJ // MIB * 3 // 4) * MIB
+print(f"phase 1: tmpfs 256 MiB, ramfs 256 MiB, evictfs {idle * OBJ // MIB} MiB idle + 32 MiB "
       f"in use, disk cache {resident(disk_addr, disk_len)} MiB; MemAvailable "
       f"{start['MemAvailable']} MiB, hog target {target // MIB} MiB")
 code, header, rows = run_hog(target, disk_addr, disk_len)
@@ -242,12 +247,12 @@ assert os.path.exists("pinned") and os.path.exists("open")
 worst = profile(rows, "phase 1")
 # MemAvailable is an estimate, so the hog can also be satisfied from disk
 # cache. Require real participation, not a fixed share.
-assert end["files"] - 2 <= IDLE * 3 // 4, end
+assert end["files"] - 2 <= idle * 3 // 4, end
 # Proportional reclaim: while at least 128 MiB is idle, no single step gives
 # back more than a fifth of it. kswapd typically takes about an eighth per wakeup.
 assert worst <= 0.2, f"evictfs gave back {worst:.0%} of its idle data in one step"
 print(f"PASS guest pressure: hog reached {rows[-1][0]} MiB without OOM, evictfs evicted "
-      f"{IDLE + 2 - end['files']} of {IDLE} idle objects, tmpfs, ramfs, mapped and open "
+      f"{idle + 2 - end['files']} of {idle} idle objects, tmpfs, ramfs, mapped and open "
       f"objects intact")
 
 pinned.close()
