@@ -1,0 +1,14 @@
+.DS_Store
+*.swp
+*.swo
+__pycache__/
+*.pyc
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+bench/runner

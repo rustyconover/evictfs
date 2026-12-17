@@ -1,0 +1,81 @@
+#!/bin/bash
+# Dedicated VM only. drop_caches affects the entire guest.
+set -euo pipefail
+mode=${1:-test}
+dir=$(mktemp -d)
+aux=$(mktemp -d)
+loaded=0
+cleanup() {
+    if mountpoint -q "$aux"; then umount "$aux"; fi
+    if mountpoint -q "$dir"; then umount "$dir"; fi
+    if ((loaded)); then rmmod evictfs; fi
+    rmdir "$dir" "$aux"
+}
+trap cleanup EXIT
+mount_cache() {
+    mount -t evictfs -o nodev,nosuid,noexec none "$1"
+}
+start=$(date "+%F %T")
+insmod ./evictfs.ko
+loaded=1
+mount_cache "$dir"
+if [[ $mode == stress ]]; then
+    mount_cache "$aux"
+    # Keep a second cache alive while the first one churns.
+    python3 -u tests/stress.py "$dir" "${2:-30}" &
+    worker=$!
+    for i in $(seq 1 25); do
+        python3 - "$aux" <<'PY'
+import os
+import sys
+sys.path.insert(0, 'tests')
+from common import build, publish, stats
+os.chdir(sys.argv[1])
+assert not any(stats().values())
+fd = build()
+os.write(fd, b"other")
+publish(fd, "0")
+assert stats()["pinned_bytes"] == 5
+os.close(fd)
+PY
+        umount "$aux"
+        mount_cache "$aux"
+    done
+    wait "$worker"
+    umount "$aux"
+    echo "PASS 25 parallel mount/unmount cycles and per-mount isolation"
+else
+    if [[ $mode == pressure ]]; then export PRESSURE=1; fi
+    python3 -u tests/cache.py "$dir"
+    python3 -u tests/writes.py "$dir"
+    for opt in size=0 size=1 size=18446744073709551615G max_files=0 size=4M,size=8M staging_suffix= staging_suffix=/tmp staging_suffix=.a,staging_suffix=.b; do
+        if mount -t evictfs -o "$opt" none "$aux" 2>/dev/null; then
+            echo "invalid mount option accepted: $opt" >&2
+            exit 1
+        fi
+    done
+    mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8" none "$aux"
+    python3 -u tests/limits.py "$aux"
+    umount "$aux"
+    mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8,staging_suffix=.tmp" none "$aux"
+    python3 -u tests/staging.py "$aux"
+    umount "$aux"
+fi
+umount "$dir"
+rmmod evictfs
+loaded=0
+if [[ $mode == stress ]]; then
+    for i in $(seq 1 20); do
+        insmod ./evictfs.ko
+        loaded=1
+        mount_cache "$dir"
+        umount "$dir"
+        rmmod evictfs
+        loaded=0
+    done
+    echo "PASS 20 additional module load/unload cycles"
+fi
+log=$(dmesg --since "$start")
+if grep -E 'BUG:|WARNING:|Oops:|Kernel panic|general protection fault|possible circular locking|Out of memory:|INFO: task .* blocked' <<<"$log"; then
+    exit 1
+fi

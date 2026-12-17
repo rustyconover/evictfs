@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>evictfs performance · ARM64 Linux</title>
+<style>
+:root{color-scheme:light dark;--a:var(--chart-1,#306fea);--b:var(--chart-2,#278f85);--c:var(--chart-3,#c68636);--line:var(--border,#8885);--dim:var(--muted-foreground,GrayText)}
+body{margin:0;font:14px var(--font-sans,system-ui);color:var(--foreground,CanvasText);font-variant-numeric:tabular-nums}
+main{max-width:860px;margin:auto}
+header,.legend{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+select{font:inherit;color:inherit;background:var(--card,Canvas);padding:4px 6px;border-radius:6px;border:1px solid var(--line)}
+.legend{justify-content:flex-start;gap:16px;margin:15px 0;font-size:13px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:5px}
+.row{display:grid;grid-template-columns:115px 1fr 80px;align-items:center;gap:12px;border-top:1px solid var(--line);padding:8px 0}
+small,footer,.caption{font-size:12px;color:var(--dim);line-height:1.45}
+.caption{text-align:right;padding-bottom:5px}
+small{display:block}
+b{text-align:right}
+.series{display:flex;align-items:center;gap:10px;font-size:12px;line-height:18px}
+.track{flex:1}
+.bar{height:8px;border-radius:0 3px 3px 0}
+.series span{text-align:right;width:70px}
+footer{margin-top:7px}
+@media(max-width:500px){body{font-size:13px}.row{grid-template-columns:81px 1fr 48px;gap:6px}.legend{gap:8px;font-size:12px}.series{gap:4px;font-size:11px}.series span{width:54px}small{font-size:11px}}
+</style>
+<main>
+<header><strong>Median operations per second</strong>
+<select id="job" aria-label="Operation">
+<option value="read">Open, read, close</option>
+<option value="held">Pre-opened read</option>
+<option value="map">Map and touch</option>
+<option value="sendfile">TCP sendfile</option>
+<option value="publish">Publish</option>
+<option value="lookup">Opens and misses</option>
+<option value="append">Reads after append</option>
+</select></header>
+<div class="legend" id="legend"></div>
+<div class="caption" id="caption"></div>
+<section id="plot" aria-live="polite"></section>
+<footer id="note"></footer>
+</main>
+<script>
+const rows = __MEASUREMENTS__;
+const get = id => document.getElementById(id);
+const hasBase = 'baseline_ops_s' in rows[0];
+const variants = [['evictfs','Updated evictfs','a'],['tmpfs','tmpfs','b']];
+if (hasBase) variants.splice(1,0,['baseline','Original evictfs','c']);
+get('legend').innerHTML=variants.map(([key,name,color])=>'<span><i style="background:var(--'+color+')"></i>'+name+'</span>').join('');
+get('caption').textContent=hasBase?'Updated vs original':'Updated vs tmpfs';
+const size = n=>n===1048576?'1 MiB':(n/1024)+' KiB';
+function update(){
+ const job=get('job').value;
+ const selected=rows.filter(r=>job==='append'?r.job==='read' && r.workers===1 && r.bytes===1048576:
+    job==='lookup'?['open','miss'].includes(r.job):r.job===job && !r.append_bytes);
+ get('plot').innerHTML=selected.map(r=>{
+   const max=Math.max(...variants.map(([k])=>r[k+'_ops_s']));
+   const delta=hasBase?r.vs_baseline_paired_delta_pct:r.paired_delta_pct;
+   const title=job==='lookup'?(r.job==='open'?'Open + close':'Miss'):job==='append'?(r.append_bytes?size(r.append_bytes):'One write'):size(r.bytes);
+   const detail=job==='append'?(r.append_bytes?'per append':'1 MiB'):(r.workers===1?'1 worker':'4 workers');
+   const bars=variants.map(([key,name,color])=>{
+     const n=r[key+'_ops_s'];
+     return '<div class="series" title="'+name+' · median p99 '+r[key+'_p99_us']+' µs"><div class="track"><div class="bar" style="background:var(--'+color+');width:'+100*n/max+'%"></div></div><span>'+Math.round(n).toLocaleString('en-US')+'</span></div>';
+   }).join('');
+   return '<div class="row"><div>'+title+'<small>'+detail+'</small></div><div>'+bars+'</div><b>'+(delta>0?'+':'')+delta.toFixed(1)+'%</b></div>';
+ }).join('');
+ get('note').textContent=selected[0].pairs+' rounds per case on ARM64 Linux. Each row has its own scale. Percentages are median changes within rounds. '+(job==='append'?'All reads cover a full 1 MiB object.':job==='map'?'The test touches one byte per page.':'');
+}
+get('job').onchange=update;update();
+</script>
+</html>

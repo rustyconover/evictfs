@@ -1,0 +1,9 @@
+round,fs,anonymous_mib,idle_objects,evicted,evicted_mib,mapped_object
+1,evictfs,1472,256,128,256,intact
+1,tmpfs,1472,256,0,0,intact
+2,tmpfs,1528,256,0,0,intact
+2,evictfs,1528,256,128,256,intact
+3,evictfs,1600,256,128,256,intact
+3,tmpfs,1600,256,0,0,intact
+4,tmpfs,1648,256,0,0,intact
+4,evictfs,1648,256,256,512,intact

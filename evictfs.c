@@ -1,0 +1,1040 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Experimental, single-directory object cache for Linux 6.12. */
+#include <linux/fs.h>
+#include <linux/highmem.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/namei.h>
+#include <linux/pagemap.h>
+#include <linux/seq_file.h>
+#include <linux/shrinker.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/statfs.h>
+#include <linux/xattr.h>
+
+/* All byte counters are logical file lengths, including sparse holes. */
+struct cache_stats {
+	u64 files, bytes, idle_bytes;
+	u64 hits, misses, scans, evictions, evicted_bytes;
+};
+
+struct cache {
+	struct shrinker *shrinker;
+	struct inode *dir;
+	spinlock_t lock; /* protects LRU, count, and object state */
+	struct list_head lru;
+	/* The directory inode lock protects temporary names and their list. */
+	struct list_head staging;
+	unsigned long staged;
+	char suffix[NAME_MAX + 1];
+	unsigned long count;
+	struct cache_stats stats;
+	u64 max_pages, used_pages, max_files, used_files;
+};
+
+struct cache_attr {
+	struct list_head link;
+	size_t size;
+	char data[]; /* name including user. and NUL, then value */
+};
+
+struct object {
+	struct list_head idle;
+	struct dentry *name; /* pinned by create or simple_link */
+	struct pid *creator; /* named builder only */
+	struct list_head attrs; /* c->lock protects bounded user metadata */
+	unsigned int opens;
+	atomic_t build_error; /* first failure, shared by all open descriptions */
+	u64 size, pages;
+	enum { BUILDING, PUBLISHED, EVICTED } state;
+};
+
+/* Caller holds c->lock. Published objects have a fixed length. */
+static void cache_idle(struct cache *c, struct object *obj)
+{
+	list_add_tail(&obj->idle, &c->lru);
+	c->count++;
+	c->stats.idle_bytes += obj->size;
+}
+
+static void cache_activate(struct cache *c, struct object *obj)
+{
+	list_del_init(&obj->idle);
+	c->count--;
+	c->stats.idle_bytes -= obj->size;
+}
+
+static int cache_open(struct inode *inode, struct file *file)
+{
+	struct cache *c = inode->i_sb->s_fs_info;
+	struct object *obj = inode->i_private;
+	int ret = 0;
+
+	spin_lock(&c->lock);
+	/* A lookup racing rename can have pinned the previous version. */
+	if (obj->creator && !(file->f_mode & FMODE_CREATED))
+		ret = -ENOENT;
+	else if (obj->state != BUILDING && (file->f_mode & FMODE_WRITE))
+		ret = -EPERM;
+	else {
+		if (obj->state == PUBLISHED) {
+			c->stats.hits++;
+			if (!obj->opens)
+				cache_activate(c, obj);
+		}
+		if (c->suffix[0])
+			file->f_mode |= FMODE_CAN_ODIRECT;
+		obj->opens++;
+	}
+	spin_unlock(&c->lock);
+	return ret;
+}
+
+/* VMAs and duplicated descriptors keep the struct file alive. */
+static int cache_release(struct inode *inode, struct file *file)
+{
+	struct cache *c = inode->i_sb->s_fs_info;
+	struct object *obj = inode->i_private;
+
+	spin_lock(&c->lock);
+	if (--obj->opens == 0 && obj->state == PUBLISHED)
+		cache_idle(c, obj);
+	spin_unlock(&c->lock);
+	return 0;
+}
+
+/*
+ * Reserve logical pages before growing a private object. Sparse holes must
+ * count too: a writable mapping can populate them without another write().
+ * The inode lock serializes changes to an object's size. Only take the
+ * mount lock for the accounting, never while allocating or freeing pages.
+ */
+static int cache_charge(struct inode *inode, loff_t length)
+{
+	struct cache *c = inode->i_sb->s_fs_info;
+	struct object *obj = inode->i_private;
+	u64 pages;
+
+	if (!c->max_pages)
+		return 0;
+	pages = DIV_ROUND_UP((u64)length, PAGE_SIZE);
+	if (pages == obj->pages)
+		return 0;
+	spin_lock(&c->lock);
+	if (pages > c->max_pages - c->used_pages + obj->pages) {
+		spin_unlock(&c->lock);
+		return -ENOSPC;
+	}
+	c->used_pages = c->used_pages - obj->pages + pages;
+	obj->pages = pages;
+	spin_unlock(&c->lock);
+	return 0;
+}
+
+/*
+ * A shared write fault can run concurrently with a buffered write, even
+ * while the latter is copying from userspace under the inode lock. Never
+ * acquire that lock here. Keep the first failure until inode destruction.
+ */
+static void cache_record_error(struct object *obj, int err)
+{
+	if (err == -ENOMEM || err == -ENOSPC || err == -EIO)
+		atomic_cmpxchg(&obj->build_error, 0, err);
+}
+
+static int cache_flush(struct file *file, fl_owner_t id)
+{
+	struct object *obj = file_inode(file)->i_private;
+
+	return atomic_read(&obj->build_error);
+}
+
+static int cache_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+{
+	struct inode *inode = file_inode(file);
+	struct object *obj = inode->i_private;
+	int err;
+
+	inode_lock_shared(inode);
+	err = atomic_read(&obj->build_error);
+	inode_unlock_shared(inode);
+	return err;
+}
+
+/*
+ * Like tmpfs, accept O_DIRECT for cache clients. The page cache is the
+ * storage itself. Never enter the generic block-device direct I/O paths.
+ */
+static ssize_t cache_read(struct kiocb *iocb, struct iov_iter *to)
+{
+	return filemap_read(iocb, to, 0);
+}
+
+/* Both vfs_link and vfs_rename hold the same inode lock. */
+static ssize_t cache_write(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct object *obj = inode->i_private;
+	size_t requested = iov_iter_count(from);
+	ssize_t ret = -EPERM;
+
+	inode_lock(inode);
+	if (obj->state != BUILDING)
+		goto out;
+	ret = atomic_read(&obj->build_error);
+	if (ret)
+		goto out;
+	iocb->ki_flags &= ~IOCB_DIRECT;
+	ret = generic_write_checks(iocb, from);
+	if (ret > 0) {
+		loff_t end = iocb->ki_pos + ret;
+
+		if (end > i_size_read(inode) && cache_charge(inode, end)) {
+			ret = -ENOSPC;
+			goto record;
+		}
+		ret = __generic_file_write_iter(iocb, from);
+		if (end > i_size_read(inode)) {
+			/* A fault can leave a partially allocated final folio. */
+			truncate_pagecache(inode, i_size_read(inode));
+			cache_charge(inode, i_size_read(inode));
+		}
+	}
+record:
+	if (ret < 0)
+		cache_record_error(obj, ret);
+	else if (ret < requested)
+		/* Preserve the short count. Some failures lose their errno. */
+		cache_record_error(obj, -EIO);
+out:
+	inode_unlock(inode);
+	return ret;
+}
+
+static int cache_setattr(struct mnt_idmap *idmap, struct dentry *d,
+			 struct iattr *attr)
+{
+	struct inode *inode = d_inode(d);
+	struct object *obj = inode->i_private;
+	int ret;
+
+	if (obj->state != BUILDING) {
+		struct cache *c = inode->i_sb->s_fs_info;
+		unsigned int times = ATTR_ATIME | ATTR_MTIME | ATTR_CTIME | ATTR_TOUCH;
+
+		/* Some cache clients touch a hit to record recency. */
+		if (obj->state == PUBLISHED && c->suffix[0] &&
+		    !(attr->ia_valid & ~times))
+			return simple_setattr(idmap, d, attr);
+		return -EPERM;
+	}
+	if (obj->creator && obj->creator != task_tgid(current))
+		return -EPERM;
+	if (!(attr->ia_valid & ATTR_SIZE))
+		return simple_setattr(idmap, d, attr);
+	ret = atomic_read(&obj->build_error);
+	if (ret)
+		return ret;
+	if (attr->ia_size > i_size_read(inode)) {
+		ret = cache_charge(inode, attr->ia_size);
+		if (ret) {
+			cache_record_error(obj, ret);
+			return ret;
+		}
+	}
+	ret = simple_setattr(idmap, d, attr);
+	cache_charge(inode, i_size_read(inode));
+	if (ret)
+		cache_record_error(obj, ret);
+	return ret;
+}
+
+/*
+ * user.* metadata follows the cache object across rename until eviction.
+ * Bound the aggregate storage (including list nodes) per object.
+ */
+#define CACHE_ATTR_LIMIT SZ_16K
+
+static int cache_getxattr(const struct xattr_handler *handler, struct dentry *d,
+			  struct inode *inode, const char *suffix, void *buf, size_t size)
+{
+	const char *name = xattr_full_name(handler, suffix);
+	struct cache *c = inode->i_sb->s_fs_info;
+	struct object *obj = inode->i_private;
+	struct cache_attr *attr;
+	int ret = -ENODATA;
+
+	if (!obj)
+		return -EOPNOTSUPP;
+	spin_lock(&c->lock);
+	list_for_each_entry(attr, &obj->attrs, link) {
+		if (strcmp(attr->data, name))
+			continue;
+		ret = attr->size;
+		if (buf && size < attr->size)
+			ret = -ERANGE;
+		else if (buf)
+			memcpy(buf, attr->data + strlen(name) + 1, attr->size);
+		break;
+	}
+	spin_unlock(&c->lock);
+	return ret;
+}
+
+static ssize_t cache_listxattr(struct dentry *d, char *buf, size_t size)
+{
+	struct inode *inode = d_inode(d);
+	struct cache *c = inode->i_sb->s_fs_info;
+	struct object *obj = inode->i_private;
+	struct cache_attr *attr;
+	ssize_t used = 0;
+
+	spin_lock(&c->lock);
+	list_for_each_entry(attr, &obj->attrs, link) {
+		size_t len = strlen(attr->data) + 1;
+
+		if (buf && used + len > size) {
+			used = -ERANGE;
+			break;
+		}
+		if (buf)
+			memcpy(buf + used, attr->data, len);
+		used += len;
+	}
+	spin_unlock(&c->lock);
+	return used;
+}
+
+/* The VFS serializes metadata changes and publication on the inode. */
+static int cache_setxattr(const struct xattr_handler *handler, struct mnt_idmap *idmap,
+			  struct dentry *d, struct inode *inode, const char *suffix,
+			  const void *buf, size_t size, int flags)
+{
+	const char *name = xattr_full_name(handler, suffix);
+	struct cache *c = inode->i_sb->s_fs_info;
+	struct object *obj = inode->i_private;
+	struct cache_attr *a, *old = NULL, *new = NULL;
+	size_t total = 0, len = strlen(name) + 1;
+
+	if (!obj || obj->state != BUILDING ||
+	    (obj->creator && obj->creator != task_tgid(current)))
+		return -EPERM;
+	list_for_each_entry(a, &obj->attrs, link) {
+		if (!strcmp(a->data, name))
+			old = a;
+		else
+			total += struct_size(a, data, strlen(a->data) + 1 + a->size);
+	}
+	if (old && (flags & XATTR_CREATE))
+		return -EEXIST;
+	if (!old && (!buf || (flags & XATTR_REPLACE)))
+		return -ENODATA;
+	if (buf) {
+		if (total + struct_size(new, data, len + size) > CACHE_ATTR_LIMIT)
+			return -E2BIG;
+		new = kmalloc(struct_size(new, data, len + size), GFP_KERNEL);
+		if (!new)
+			return -ENOMEM;
+		new->size = size;
+		memcpy(new->data, name, len);
+		memcpy(new->data + len, buf, size);
+	}
+	spin_lock(&c->lock);
+	if (old)
+		list_del(&old->link);
+	if (new)
+		list_add(&new->link, &obj->attrs);
+	spin_unlock(&c->lock);
+	kfree(old);
+	return 0;
+}
+
+static const struct xattr_handler cache_user_attr = {
+	.prefix = XATTR_USER_PREFIX,
+	.get = cache_getxattr,
+	.set = cache_setxattr,
+};
+
+static const struct xattr_handler * const cache_xattrs[] = {
+	&cache_user_attr,
+	NULL,
+};
+
+static const struct inode_operations object_iops = {
+	.getattr = simple_getattr,
+	.listxattr = cache_listxattr,
+	.setattr = cache_setattr,
+};
+
+/* Only installed for shared mappings which can become writable. */
+static vm_fault_t cache_fault(struct vm_fault *vmf)
+{
+	vm_fault_t ret = filemap_fault(vmf);
+	struct object *obj;
+
+	/*
+	 * RETRY can drop the fault lock. Only access the VMA on a terminal
+	 * error. A failed read is independent of the builder's write status.
+	 */
+	if (likely(!(ret & VM_FAULT_ERROR)) || !(vmf->flags & FAULT_FLAG_WRITE))
+		return ret;
+
+	obj = file_inode(vmf->vma->vm_file)->i_private;
+	if (ret & VM_FAULT_OOM) {
+		/*
+		 * Signal a failed userspace store. Keep the original result
+		 * for kernel callers such as MADV_POPULATE_WRITE, which can
+		 * report ENOMEM directly to the application.
+		 */
+		cache_record_error(obj, -ENOMEM);
+		return (vmf->flags & FAULT_FLAG_USER) ? VM_FAULT_SIGBUS : ret;
+	}
+	cache_record_error(obj, -EIO);
+	return ret;
+}
+
+static const struct vm_operations_struct cache_shared_vm_ops = {
+	.fault = cache_fault,
+	.map_pages = filemap_map_pages,
+	.page_mkwrite = filemap_page_mkwrite,
+};
+
+static int cache_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	int ret = generic_file_mmap(file, vma);
+
+	if (!ret && vma_is_shared_maywrite(vma))
+		vma->vm_ops = &cache_shared_vm_ops;
+	return ret;
+}
+
+static const struct file_operations object_fops = {
+	.owner = THIS_MODULE,
+	.open = cache_open,
+	.flush = cache_flush,
+	.release = cache_release,
+	.read_iter = cache_read,
+	.write_iter = cache_write,
+	.llseek = generic_file_llseek,
+	.mmap = cache_mmap,
+	.splice_read = filemap_splice_read,
+	.fsync = cache_fsync,
+};
+
+/*
+ * A large write can fill several base pages in one folio. This amortizes
+ * page-cache lookups and references on later reads. Keep ram_aops for
+ * zero-fill, dirtying and write_end, including short-copy handling.
+ */
+static struct address_space_operations cache_aops __ro_after_init;
+
+static int cache_write_begin(struct file *file, struct address_space *mapping,
+			     loff_t pos, unsigned int len, struct folio **out,
+			     void **fsdata)
+{
+	struct folio *folio;
+	size_t offset, size;
+	fgf_t flags = FGP_WRITEBEGIN | fgf_set_order(len);
+
+	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, flags,
+				    mapping_gfp_mask(mapping));
+	if (IS_ERR(folio)) {
+		/* generic_perform_write returns only a count after any progress.
+		 * Save the allocation error here, before that information is lost.
+		 */
+		cache_record_error(mapping->host->i_private, PTR_ERR(folio));
+		return PTR_ERR(folio);
+	}
+
+	/* A pre-existing folio or allocation fallback can be smaller than
+	 * requested. Match generic_perform_write's actual copy boundary.
+	 */
+	size = folio_size(folio);
+	offset = offset_in_folio(folio, pos);
+	len = min_t(size_t, len, size - offset);
+	if (!folio_test_uptodate(folio) && len != size)
+		folio_zero_segments(folio, 0, offset, offset + len, size);
+	*out = folio;
+	return 0;
+}
+
+static struct inode *cache_new_inode(struct mnt_idmap *idmap, struct inode *dir,
+				     umode_t mode)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+	struct inode *inode = new_inode(dir->i_sb);
+	struct object *obj;
+
+	if (!inode)
+		return ERR_PTR(-ENOMEM);
+	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+	if (!obj) {
+		iput(inode);
+		return ERR_PTR(-ENOMEM);
+	}
+	if (c->max_files) {
+		spin_lock(&c->lock);
+		if (c->used_files == c->max_files) {
+			spin_unlock(&c->lock);
+			kfree(obj);
+			iput(inode);
+			return ERR_PTR(-ENOSPC);
+		}
+		c->used_files++;
+		spin_unlock(&c->lock);
+	}
+	INIT_LIST_HEAD(&obj->idle);
+	INIT_LIST_HEAD(&obj->attrs);
+	inode->i_private = obj;
+	inode->i_ino = get_next_ino();
+	inode_init_owner(idmap, inode, dir, mode);
+	simple_inode_init_ts(inode);
+	inode->i_op = &object_iops;
+	inode->i_fop = &object_fops;
+	inode->i_mapping->a_ops = &cache_aops;
+	mapping_set_folio_order_range(inode->i_mapping, 0, get_order(SZ_64K));
+	/* Prefer failing a cache fill to provoking OOM for a data page. */
+	mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER | __GFP_NORETRY |
+			     __GFP_NOWARN);
+	mapping_set_unevictable(inode->i_mapping);
+	return inode;
+}
+
+static int cache_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
+			 struct file *file, umode_t mode)
+{
+	struct inode *inode = cache_new_inode(idmap, dir, mode);
+
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	d_tmpfile(file, inode);
+	return finish_open_simple(file, 0);
+}
+
+static bool cache_temporary(struct cache *c, const char *name, size_t len)
+{
+	size_t i, n = strlen(c->suffix);
+
+	if (!n || len < n)
+		return false;
+	name += len - n;
+	for (i = 0; i < n; i++)
+		if (c->suffix[i] != '?' && c->suffix[i] != name[i])
+			return false;
+	return true;
+}
+
+static int cache_seal(struct inode *inode)
+{
+	struct object *obj = inode->i_private;
+	int ret, err;
+
+	if (obj->state != BUILDING)
+		return -EPERM;
+	/*
+	 * Exclude shared writers before sampling the error. A last store
+	 * could fault and its VMA disappear just before we deny new maps.
+	 */
+	ret = mapping_deny_writable(inode->i_mapping);
+	err = atomic_read(&obj->build_error);
+	if (err && !ret)
+		mapping_allow_writable(inode->i_mapping);
+	if (err || ret)
+		return err ?: ret;
+
+	return 0;
+}
+
+/* Caller holds c->lock and the parent inode lock. */
+static void cache_publish(struct cache *c, struct inode *inode, struct dentry *dst)
+{
+	struct object *obj = inode->i_private;
+
+	obj->name = dst;
+	obj->size = i_size_read(inode);
+	c->stats.files++;
+	c->stats.bytes += obj->size;
+	obj->state = PUBLISHED;
+	/* Both link and rename can publish a file with no open readers. */
+	if (!obj->opens)
+		cache_idle(c, obj);
+}
+
+static int cache_link(struct dentry *src, struct inode *dir, struct dentry *dst)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+	struct inode *inode = d_inode(src);
+	int ret;
+
+	/* Only unnamed builders can publish via linkat. */
+	if (inode->i_nlink || cache_temporary(c, dst->d_name.name, dst->d_name.len))
+		return -EPERM;
+	ret = cache_seal(inode);
+	if (ret)
+		return ret;
+	spin_lock(&c->lock);
+	cache_publish(c, inode, dst);
+	spin_unlock(&c->lock);
+	simple_link(src, dir, dst);
+	d_rehash(dst);
+	return 0;
+}
+
+/* The VFS holds the parent and victim inode locks for unlink/replacement. */
+static void cache_forget(struct cache *c, struct object *obj)
+{
+	if (obj->state == PUBLISHED) {
+		if (!obj->opens)
+			cache_activate(c, obj);
+		c->stats.files--;
+		c->stats.bytes -= obj->size;
+	} else {
+		list_del_init(&obj->idle);
+		c->staged--;
+	}
+	obj->state = EVICTED;
+	obj->name = NULL;
+}
+
+static int cache_unlink(struct inode *dir, struct dentry *d)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+
+	spin_lock(&c->lock);
+	cache_forget(c, d_inode(d)->i_private);
+	spin_unlock(&c->lock);
+	return simple_unlink(dir, d);
+}
+
+/* A closed stage is still needed between close, setxattr and rename.
+ * Reclaim only after its creating process exits and all references drain.
+ * The exclusive directory lock serializes list and namespace changes.
+ */
+static unsigned long cache_reap(struct cache *c, unsigned long limit)
+{
+	struct object *obj;
+	unsigned long freed = 0;
+
+	limit = min(limit, c->staged);
+	while (limit--) {
+		struct dentry *d;
+
+		obj = list_first_entry(&c->staging, struct object, idle);
+		d = obj->name;
+		list_move_tail(&obj->idle, &c->staging);
+		if (pid_has_task(obj->creator, PIDTYPE_TGID))
+			continue;
+		spin_lock(&d->d_lock);
+		if (d_count(d) != 1) {
+			spin_unlock(&d->d_lock);
+			continue;
+		}
+		__d_drop(d);
+		spin_unlock(&d->d_lock);
+		list_del_init(&obj->idle);
+		c->staged--;
+		simple_unlink(c->dir, d);
+		freed++;
+	}
+	return freed;
+}
+
+static int cache_create(struct mnt_idmap *idmap, struct inode *dir,
+			struct dentry *d, umode_t mode, bool excl)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+	struct inode *inode;
+	struct object *obj;
+
+	if (!cache_temporary(c, d->d_name.name, d->d_name.len))
+		return -EACCES;
+	cache_reap(c, 8);
+	inode = cache_new_inode(idmap, dir, mode);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	obj = inode->i_private;
+	obj->creator = get_pid(task_tgid(current));
+	obj->name = dget(d);
+	list_add_tail(&obj->idle, &c->staging);
+	c->staged++;
+	d_instantiate(d, inode);
+	if (d_unhashed(d))
+		d_rehash(d);
+	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+	return 0;
+}
+
+static int cache_rename(struct mnt_idmap *idmap, struct inode *dir,
+			struct dentry *src, struct inode *new_dir,
+			struct dentry *dst, unsigned int flags)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+	struct inode *inode = d_inode(src);
+	struct object *obj = inode->i_private;
+	struct inode *victim = d_inode(dst);
+	struct pid *creator = obj->creator;
+	int ret;
+
+	if (flags & ~RENAME_NOREPLACE)
+		return -EINVAL;
+	if (dir != new_dir || creator != task_tgid(current) ||
+	    cache_temporary(c, dst->d_name.name, dst->d_name.len))
+		return -EPERM;
+	ret = cache_seal(inode);
+	if (ret)
+		return ret;
+	ret = simple_rename(idmap, dir, src, new_dir, dst, flags);
+	if (ret) {
+		mapping_allow_writable(inode->i_mapping);
+		return ret;
+	}
+	/* d_move after this callback preserves the source dentry. */
+	spin_lock(&c->lock);
+	if (victim)
+		cache_forget(c, victim->i_private);
+	list_del_init(&obj->idle);
+	c->staged--;
+	obj->creator = NULL;
+	cache_publish(c, inode, src);
+	spin_unlock(&c->lock);
+	put_pid(creator);
+	return 0;
+}
+
+struct cache_iterator {
+	struct dir_context ctx;
+	struct dir_context *out;
+	struct cache *cache;
+};
+
+static bool cache_emit(struct dir_context *ctx, const char *name, int len,
+		       loff_t pos, u64 ino, unsigned int type)
+{
+	struct cache_iterator *it = container_of(ctx, struct cache_iterator, ctx);
+
+	if (type == DT_REG && cache_temporary(it->cache, name, len))
+		return true;
+	it->out->pos = pos;
+	return it->out->actor(it->out, name, len, pos, ino, type);
+}
+
+static int cache_iterate(struct file *file, struct dir_context *ctx)
+{
+	struct cache_iterator it = {
+		.ctx = { .actor = cache_emit, .pos = ctx->pos },
+		.out = ctx,
+		.cache = file_inode(file)->i_sb->s_fs_info,
+	};
+	int ret = dcache_readdir(file, &it.ctx);
+
+	ctx->pos = it.ctx.pos;
+	return ret;
+}
+
+static const struct file_operations cache_dir_fops = {
+	.owner = THIS_MODULE,
+	.open = dcache_dir_open,
+	.release = dcache_dir_close,
+	.llseek = dcache_dir_lseek,
+	.read = generic_read_dir,
+	.iterate_shared = cache_iterate,
+	.fsync = noop_fsync,
+};
+
+static struct dentry *cache_lookup(struct inode *dir, struct dentry *d,
+				   unsigned int flags)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+
+	if (d->d_name.len > NAME_MAX)
+		return ERR_PTR(-ENAMETOOLONG);
+	/* The parent is exclusively locked for creation. Keep the new dentry
+	 * unhashed until cache_link so racing opens cannot hit a transient
+	 * negative entry and bypass miss accounting.
+	 */
+	if (flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET))
+		return NULL;
+	if (flags & LOOKUP_OPEN) {
+		spin_lock(&c->lock);
+		c->stats.misses++;
+		spin_unlock(&c->lock);
+	}
+	return ERR_PTR(-ENOENT);
+}
+
+static const struct inode_operations dir_iops = {
+	.lookup = cache_lookup,
+	.tmpfile = cache_tmpfile,
+	.link = cache_link,
+};
+
+static const struct inode_operations staging_dir_iops = {
+	.lookup = cache_lookup,
+	.tmpfile = cache_tmpfile,
+	.create = cache_create,
+	.rename = cache_rename,
+	.unlink = cache_unlink,
+	.link = cache_link,
+};
+
+static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
+{
+	struct cache *c = s->private_data;
+
+	return (READ_ONCE(c->count) + READ_ONCE(c->staged)) ?: SHRINK_EMPTY;
+}
+
+static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
+{
+	struct cache *c = s->private_data;
+	unsigned long scanned = 0, freed = 0, limit;
+
+	if (!(sc->gfp_mask & __GFP_FS) || !inode_trylock(c->dir))
+		return SHRINK_STOP;
+
+	/* Leave room to reclaim published files even with many live stages. */
+	scanned = min(sc->nr_to_scan / 2, c->staged);
+	if (!READ_ONCE(c->count))
+		scanned = min(sc->nr_to_scan, c->staged);
+	freed = cache_reap(c, scanned);
+	spin_lock(&c->lock);
+	c->stats.scans++;
+	limit = scanned + min(sc->nr_to_scan - scanned, c->count);
+	while (scanned < limit && !list_empty(&c->lru)) {
+		struct object *obj = list_first_entry(&c->lru, struct object, idle);
+		struct dentry *d = obj->name;
+
+		scanned++;
+		/* Also spare O_PATH handles and lookups already in progress. */
+		spin_lock(&d->d_lock);
+		if (d_count(d) != 1) {
+			spin_unlock(&d->d_lock);
+			list_move_tail(&obj->idle, &c->lru);
+			continue;
+		}
+		__d_drop(d);
+		spin_unlock(&d->d_lock);
+		cache_activate(c, obj);
+		obj->state = EVICTED;
+		c->stats.files--;
+		c->stats.bytes -= obj->size;
+		c->stats.evictions++;
+		c->stats.evicted_bytes += obj->size;
+		spin_unlock(&c->lock);
+
+		/* Drop the namespace reference outside both spinlocks. */
+		simple_unlink(c->dir, d);
+		freed++;
+		cond_resched();
+		spin_lock(&c->lock);
+	}
+	spin_unlock(&c->lock);
+	inode_unlock(c->dir);
+	sc->nr_scanned = scanned;
+	return scanned ? freed : SHRINK_STOP;
+}
+
+static void cache_evict_inode(struct inode *inode)
+{
+	struct cache *c = inode->i_sb->s_fs_info;
+	struct object *obj = inode->i_private;
+
+	truncate_inode_pages_final(inode->i_mapping);
+	clear_inode(inode);
+	if (obj && (c->max_files || c->max_pages)) {
+		spin_lock(&c->lock);
+		c->used_pages -= obj->pages;
+		if (c->max_files)
+			c->used_files--;
+		spin_unlock(&c->lock);
+	}
+	if (obj) {
+		struct cache_attr *a, *next;
+
+		list_for_each_entry_safe(a, next, &obj->attrs, link)
+			kfree(a);
+		put_pid(obj->creator);
+		kfree(obj);
+	}
+}
+
+/* /proc/self/mountstats. Snapshot before formatting into the seq_file. */
+static int cache_show_stats(struct seq_file *seq, struct dentry *root)
+{
+	struct cache *c = root->d_sb->s_fs_info;
+	struct cache_stats st;
+	unsigned long idle;
+
+	spin_lock(&c->lock);
+	st = c->stats;
+	idle = c->count;
+	spin_unlock(&c->lock);
+	seq_printf(seq, "\n\tevictfs files=%llu pinned_files=%llu idle_files=%lu"
+		   " bytes=%llu pinned_bytes=%llu idle_bytes=%llu"
+		   " hits=%llu misses=%llu scans=%llu evictions=%llu evicted_bytes=%llu",
+		   st.files, st.files - idle, idle, st.bytes, st.bytes - st.idle_bytes,
+		   st.idle_bytes, st.hits, st.misses, st.scans, st.evictions,
+		   st.evicted_bytes);
+	return 0;
+}
+
+static int cache_statfs(struct dentry *root, struct kstatfs *buf)
+{
+	struct cache *c = root->d_sb->s_fs_info;
+
+	simple_statfs(root, buf);
+	spin_lock(&c->lock);
+	buf->f_blocks = c->max_pages;
+	buf->f_bfree = buf->f_bavail = c->max_pages - c->used_pages;
+	buf->f_files = c->max_files;
+	buf->f_ffree = c->max_files - c->used_files;
+	spin_unlock(&c->lock);
+	return 0;
+}
+
+static int cache_options(struct cache *c, char *options)
+{
+	char *option;
+
+	while ((option = strsep(&options, ","))) {
+		u64 value;
+
+		if (!strncmp(option, "staging_suffix=", 15)) {
+			const char *suffix = option + 15;
+
+			if (c->suffix[0] || !*suffix || strchr(suffix, '/') ||
+			    strscpy(c->suffix, suffix, sizeof(c->suffix)) < 0)
+				return -EINVAL;
+		} else if (!strncmp(option, "size=", 5)) {
+			char *arg = option + 5;
+			size_t len = strlen(arg);
+			unsigned int shift = 0;
+
+			if (!len || c->max_pages)
+				return -EINVAL;
+			switch (arg[len - 1]) {
+			case 'K':
+			case 'k':
+				shift = 10;
+				break;
+			case 'M':
+			case 'm':
+				shift = 20;
+				break;
+			case 'G':
+			case 'g':
+				shift = 30;
+				break;
+			}
+			if (shift)
+				arg[len - 1] = '\0';
+			if (kstrtou64(arg, 10, &value) || value > (U64_MAX >> shift))
+				return -EINVAL;
+			c->max_pages = (value << shift) >> PAGE_SHIFT;
+			if (!c->max_pages)
+				return -EINVAL;
+		} else if (!strncmp(option, "max_files=", 10)) {
+			if (c->max_files || kstrtou64(option + 10, 10, &value) || !value)
+				return -EINVAL;
+			c->max_files = value;
+		} else if (*option) {
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+static const struct super_operations cache_ops = {
+	.show_stats = cache_show_stats,
+	.statfs = cache_statfs,
+	.drop_inode = generic_delete_inode,
+	.evict_inode = cache_evict_inode,
+};
+
+static int cache_fill(struct super_block *sb, void *data, int silent)
+{
+	struct cache *c;
+	struct inode *dir;
+
+	c = kzalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	sb->s_fs_info = c;
+	if (cache_options(c, data))
+		return -EINVAL;
+	sb->s_magic = 0x45564943;
+	sb->s_op = &cache_ops;
+	sb->s_blocksize = PAGE_SIZE;
+	sb->s_blocksize_bits = PAGE_SHIFT;
+	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	sb->s_time_gran = 1;
+	sb->s_max_links = 1;
+	spin_lock_init(&c->lock);
+	INIT_LIST_HEAD(&c->lru);
+	INIT_LIST_HEAD(&c->staging);
+	if (c->suffix[0])
+		sb->s_xattr = cache_xattrs;
+
+	dir = new_inode(sb);
+	if (!dir)
+		return -ENOMEM;
+	dir->i_ino = get_next_ino();
+	inode_init_owner(&nop_mnt_idmap, dir, NULL, S_IFDIR | 0700);
+	simple_inode_init_ts(dir);
+	dir->i_op = c->suffix[0] ? &staging_dir_iops : &dir_iops;
+	dir->i_fop = c->suffix[0] ? &cache_dir_fops : &simple_dir_operations;
+	inc_nlink(dir);
+	sb->s_root = d_make_root(dir);
+	if (!sb->s_root)
+		return -ENOMEM;
+	c->dir = dir;
+	c->shrinker = shrinker_alloc(0, "evictfs-%s", sb->s_id);
+	if (!c->shrinker)
+		return -ENOMEM;
+	c->shrinker->private_data = c;
+	c->shrinker->count_objects = cache_count;
+	c->shrinker->scan_objects = cache_scan;
+	shrinker_register(c->shrinker);
+	return 0;
+}
+
+static struct dentry *cache_mount(struct file_system_type *type, int flags,
+				   const char *dev, void *data)
+{
+	return mount_nodev(type, flags, data, cache_fill);
+}
+
+static void cache_kill(struct super_block *sb)
+{
+	struct cache *c = sb->s_fs_info;
+
+	if (c && c->shrinker)
+		shrinker_free(c->shrinker);
+	kill_litter_super(sb);
+	kfree(c);
+}
+
+static struct file_system_type evictfs = {
+	.owner = THIS_MODULE,
+	.name = "evictfs",
+	.mount = cache_mount,
+	.kill_sb = cache_kill,
+};
+
+static int __init cache_init(void)
+{
+	cache_aops = ram_aops;
+	cache_aops.write_begin = cache_write_begin;
+	return register_filesystem(&evictfs);
+}
+
+static void __exit cache_exit(void)
+{
+	unregister_filesystem(&evictfs);
+}
+
+module_init(cache_init);
+module_exit(cache_exit);
+MODULE_DESCRIPTION("Experimental whole-file RAM cache");
+MODULE_LICENSE("GPL");

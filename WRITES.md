@@ -1,0 +1,202 @@
+# Writing an evictfs object
+
+## Existing applications that publish with rename
+
+Use a separate mount for each cache. With `staging_suffix` enabled,
+evictfs accepts named temporary files matching the suffix. A question
+mark matches one byte. Other characters are literal. The default mount
+still uses unnamed files. Both modes keep one copy of the data in the
+page cache.
+
+These examples assume an existing mountpoint, the module already loaded
+and a trusted cache worker with write access to the mounted directory.
+The root of each new mount starts with mode 0700. Set its owner to the
+account running the client after mounting.
+
+### DuckDB cache_httpfs
+
+```sh
+mount -t evictfs -o nodev,nosuid,noexec,size=128M,max_files=128,staging_suffix=.httpfs_local_cache none /mnt/duck-cache
+```
+
+```sql
+LOAD httpfs;
+LOAD cache_httpfs;
+SET cache_httpfs_cache_directory = '/mnt/duck-cache';
+```
+
+This is for the extension's disposable remote read cache. Keep DuckDB's
+database, WAL and temporary spill directory on reliable storage.
+The extension can also cache blocks in userspace. To avoid that extra
+copy, set `cache_httpfs_disk_cache_reader_enable_memory_cache = false`.
+
+### NGINX proxy cache
+
+```sh
+mount -t evictfs -o 'nodev,nosuid,noexec,size=128M,max_files=128,staging_suffix=.??????????' none /mnt/nginx-cache
+```
+
+```nginx
+# In the http block
+proxy_cache_path /mnt/nginx-cache keys_zone=demo:1m use_temp_path=off;
+# In the proxied location
+proxy_cache demo;
+```
+
+Use a flat directory without `levels`. Setting `use_temp_path=off` keeps
+the temporary files beside their eventual names. See the
+[NGINX proxy cache documentation](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_path).
+The suffix matches the dot and ten digits appended by the tested NGINX
+version. Quote it to prevent shell expansion.
+
+### What the application can rely on
+
+- Create a fresh temporary file with `O_CREAT`. Until publication, use
+  the original descriptor or a duplicate for data access. Directory listings omit
+  staged names, and attempts to reopen them for data return `ENOENT`.
+  A known path still supports metadata operations, including `stat` and
+  `O_PATH`. This is a visibility rule for trusted clients.
+- The creating process may close the file, attach `user.*` attributes
+  and rename it to a final name, or rename with its descriptor open.
+  The same checks for failed writes and live writable maps apply as for
+  `linkat()`. The rename seals the contents. A replacement leaves existing
+  readers on the original version. Both versions count against quota
+  until the old references drain.
+- Staging mounts allow `unlink()`, timestamp touches on hits and
+  `O_DIRECT` access to the same RAM pages. There is no underlying
+  device. Extended attributes are limited to 16 KiB per file including
+  bookkeeping, outside the logical data quota, and freeze at publication.
+- Only the creating process can publish a named temporary file. Use
+  `unlink()` to cancel a fill. A live process that closes a temporary
+  file without renaming or unlinking it retains the reservation.
+  After the process exits and references drain, a later create or memory
+  reclaim can collect the abandoned file. Cleanup is lazy.
+- Use this mode only with clients that create unique temporary names,
+  rename within the same directory and tolerate a missing final object.
+  In-place rewrites of published data, subdirectories and publication
+  by a different worker are unsupported.
+
+Run `make apps` to test stock DuckDB and NGINX in the dedicated ARM64 VM.
+The first run downloads the CLI, extensions and Debian NGINX package.
+The test runs the clients unprivileged against a loopback HTTP origin,
+checks origin GET counts across hits and forces guest-wide reclaim to
+verify a refill. It uses a separate cache mount for each application.
+
+## Unnamed files for application code
+
+Have the same worker create, fill, validate and publish the object. In a
+process pool, open the builder **after forking**, inside the worker. Keep
+the descriptor and its mappings private to that worker. If it dies before
+publication, the last reference disappears and the cache entry stays
+absent. A supervisor can start a fresh fill on a miss.
+
+Create a private builder with `O_TMPFILE | O_RDWR | O_CLOEXEC`. Add `O_APPEND` for
+streaming writes. A normal write or writev then starts at the current EOF
+even after a seek. Independent descriptors that refer to the same builder
+serialize their writes through the inode lock. A logical record spanning
+multiple system calls can still interleave with another writer.
+
+Use `linkat(fd, "", dirfd, name, AT_EMPTY_PATH)` as the only publication
+step. Call it only after the source transfer has completed successfully,
+the payload has been checked and any writable mappings have been removed.
+If a worker exits without reporting the outcome, look up the name first.
+It may have finished publication just before exiting.
+
+If a supervisor keeps a descriptor, it can still publish an incomplete
+object after the worker dies. Require explicit success from every writer
+before publishing. A pre-sized file can have the expected length with half
+the payload missing, and `fsync()` can succeed on that file.
+
+## Failures and publication
+
+Check every write result, including the byte count. If a write fails for
+lack of space or memory, or returns a short count, discard the builder and
+start again with a new `O_TMPFILE`. Retrying the suffix cannot repair it.
+
+- evictfs checks the requested extension against the mount's logical page
+  budget after Linux resolves the append offset. A write that exceeds the
+  budget fails with `ENOSPC` before copying bytes. Growing a file with
+  `ftruncate()` can also fail with `ENOSPC`. The file count limit applies
+  at creation, before there is a builder to close.
+- A physical page allocation failure can return `ENOMEM` directly or leave
+  a positive short count if Linux already copied a prefix. evictfs saves
+  the allocation error in both cases and releases unused reservations.
+  A short write with no saved storage error records `EIO`. An invalid buffer
+  that returns `EFAULT` without copying any bytes leaves the builder usable.
+- The first saved error belongs to the inode. Further buffered writes,
+  size changes, `fsync()`, `fdatasync()`, publication with `linkat()` or `rename()` and
+  ordinary `close()` calls report it, including through duplicates and
+  independent opens. Checking the error does not clear it. No name becomes
+  visible. Space is returned when the last reference, including any
+  mapping, is dropped.
+
+**Check close once and never retry it.** Linux releases the descriptor
+even when evictfs reports an error. Another thread may already be using
+that descriptor number.
+
+Finish all writers, check the expected length and contents, and unmap
+shared writable mappings before calling `linkat()`. A live writable mapping
+can cause `EBUSY` on a healthy builder. Unmap it and retry publication.
+Published files reject further writes with `EPERM`.
+
+## Writing through a shared mapping
+
+For a cache server that wants to handle allocation failure as a syscall
+error, request writable pages before copying the payload.
+
+1. Set the final length with `ftruncate()`. This reserves logical space.
+2. For a nonempty object, map the range with `MAP_SHARED` and
+   `PROT_READ | PROT_WRITE`. Check for `MAP_FAILED`.
+3. Call `madvise(addr, length, MADV_POPULATE_WRITE)` and check for zero.
+   If it fails, unmap and discard the builder even if `fsync()` succeeds.
+   Linux can fail to allocate a page table before evictfs sees the fault,
+   leaving only part of the range populated.
+   [Linux madvise(2)](https://man7.org/linux/man-pages/man2/madvise.2.html)
+   describes this operation. `MAP_POPULATE` can hide allocation errors.
+4. Fill the mapping, finish all writers and check `msync(addr, length, MS_SYNC)`
+   or `fsync(fd)`. Unmap all shared mappings capable of writing, including
+   inherited ones. Only publish if every step succeeded.
+
+A failed evictfs data page allocation during a shared write records
+`ENOMEM`. During population, the caller can receive that error directly.
+During a CPU store, the faulting process receives **SIGBUS**, which can
+terminate it. Another process holding the builder can still detect the
+failure. Other terminal shared write faults observed by evictfs, including
+a store into a whole page beyond EOF, record `EIO`. Faults on reads or
+private copies leave the builder's status unchanged.
+
+The first error prevents publication even if another process later fills
+the hole. Existing writable pages can still be modified. Keep a descriptor
+open until all writers finish, since an earlier close cannot report a
+future failure. Check worker exit status as well. Linux can reject a
+request or fail to allocate page tables outside the filesystem, and
+prefaulting cannot prevent later truncation or process death. Sync calls
+report builder status only. evictfs has no durable backing store.
+
+## Read performance
+
+Large buffered writes can fill page-cache folios of up to 64 KiB on the
+tested kernel. Subsequent generic reads can cover more data per reference.
+The kernel can choose smaller folios for alignment, existing pages, kernel
+configuration or memory pressure. Published objects keep the normal read,
+mmap and sendfile paths. It does not merge small writes after publication.
+
+See the [benchmark results](bench/README.md) for the measured impact of
+append size. The limits are optional. Data page allocations use limited
+retries to reduce pressure on the rest of the system. There is no guarantee
+against system-wide OOM, especially with unlimited builders or pinned files.
+
+## Verification
+
+`make test` kills a worker halfway through a mapped fill and checks that
+its name stays absent, its quota returns and a fresh worker can publish.
+It also covers concurrent appenders, quota rejection racing with
+publication, duplicate descriptors, live mappings at close, a short
+`writev()` from a faulting buffer, mixed-size writes and truncation.
+`make diagnostic` injects page allocation failures in a diskless QEMU
+kernel. It checks immediate `ENOMEM`, a one-byte short append, error
+reporting through sync and close, rejected publication, quota recovery,
+a fresh rebuild and base-page fallback. It also fails a shared write in a
+child process, checks the parent's copy of the builder, and exercises both
+failure and success with `MADV_POPULATE_WRITE`, including an early
+allocation failure that leaves `fsync()` successful.

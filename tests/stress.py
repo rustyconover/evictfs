@@ -1,0 +1,122 @@
+"""Exercise reuse of the same names across concurrent eviction and publication."""
+from concurrent.futures import ThreadPoolExecutor
+import mmap
+import os
+import random
+import sys
+import threading
+import time
+
+from common import build, publish, reclaim, stats
+
+os.chdir(sys.argv[1])
+seconds = int(sys.argv[2])
+assert seconds > 0
+start = threading.Barrier(8, timeout=30)
+stop = threading.Event()
+keys = [str(k) for k in range(32)]
+size = 16384
+
+
+def writer(worker):
+    rng = random.Random(worker)
+    published = 0
+    start.wait()
+    while not stop.is_set():
+        name = rng.choice(keys)
+        tag = bytes([int(name), worker]) + rng.randbytes(14)
+        data = tag * (size // len(tag))
+        fd = build()
+        try:
+            if rng.randrange(2):
+                os.ftruncate(fd, size)
+                with mmap.mmap(fd, size) as writable:
+                    writable[:] = data
+            else:
+                assert os.write(fd, data) == size
+            try:
+                publish(fd, name)
+            except FileExistsError:
+                continue
+            published += 1
+            assert os.pread(fd, size, 0) == data
+        finally:
+            os.close(fd)
+    return published
+
+
+def reader(worker):
+    rng = random.Random(worker)
+    hits = misses = 0
+    start.wait()
+    while not stop.is_set():
+        name = rng.choice(keys)
+        try:
+            fd = os.open(name, os.O_RDONLY)
+        except FileNotFoundError:
+            misses += 1
+            continue
+        try:
+            hits += 1
+            ino = os.fstat(fd).st_ino
+            data = os.pread(fd, size + 1, 0)
+            assert len(data) == size and data[0] == int(name)
+            assert data[:16] * (size // 16) == data
+            if rng.randrange(4):
+                assert os.stat(name).st_ino == ino
+            else:
+                with mmap.mmap(fd, 0, prot=mmap.PROT_READ, trackfd=False) as view:
+                    os.close(fd)
+                    fd = None
+                    time.sleep(0.0005)
+                    assert view[:] == data and os.stat(name).st_ino == ino
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return hits, misses
+
+
+def monitor():
+    start.wait()
+    while not stop.is_set():
+        assert set(os.listdir()) <= set(keys)
+        st = stats()
+        assert st["bytes"] == size * st["files"]
+        assert st["pinned_bytes"] == size * st["pinned_files"]
+        assert st["files"] <= len(keys)
+        stop.wait(0.002)
+
+
+def shrink():
+    start.wait()
+    while not stop.is_set():
+        reclaim()
+        stop.wait(0.005)
+
+
+with ThreadPoolExecutor(max_workers=8) as pool:
+    writers = [pool.submit(writer, n) for n in range(2)]
+    readers = [pool.submit(reader, n + 2) for n in range(4)]
+    jobs = writers + readers + [pool.submit(monitor), pool.submit(shrink)]
+    try:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            for job in jobs:
+                if job.done():
+                    job.result()
+            time.sleep(0.1)
+    finally:
+        stop.set()
+    for job in jobs:
+        job.result()
+
+reclaim()
+assert not os.listdir()
+st = stats()
+published = sum(w.result() for w in writers)
+hits, misses = map(sum, zip(*(r.result() for r in readers)))
+assert st["files"] == st["bytes"] == 0, st
+assert st["evictions"] == published > 0, (st, published)
+assert st["evicted_bytes"] == published * size
+assert st["hits"] == hits > 0 and st["misses"] == misses > 0, (st, hits, misses)
+print(f"PASS {seconds}s concurrent publication, open, mmap, readdir and reclaim", st)
