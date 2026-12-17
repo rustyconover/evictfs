@@ -12,6 +12,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
+#include <linux/uio.h>
 #include <linux/xattr.h>
 
 /* All byte counters are logical file lengths, including sparse holes. */

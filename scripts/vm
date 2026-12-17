@@ -18,14 +18,14 @@ setup)
             build-essential kmod python3 "linux-headers-$(uname -r)"
     '
     ;;
-build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan)
+build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan|x86)
     if [[ $(limactl list --format '{{.Status}}' evictfs) != Running ]]; then
         limactl start -y evictfs
     fi
     # Keep build output and all privileged operations in the Linux guest.
     guest sh -ec 'mkdir -p "$HOME/evictfs"'
     COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c tests bench/*.c bench/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -xf -'
-    if [[ $1 == diagnostic || $1 == kcsan ]]; then
+    if [[ $1 == diagnostic || $1 == kcsan || $1 == x86 ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; bash tests/diagnostic.sh "$1" "$2"' -- "$1" "${KCSAN_UNFILTERED:-0}"
         exit
     fi
@@ -49,5 +49,5 @@ build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan)
         guest bash -ec 'cd "$HOME/evictfs"; sudo bash tests/run.sh "$1" "$2"' -- "$1" "${STRESS_SECONDS:-30}"
     fi
     ;;
-*) echo 'usage: scripts/vm setup|build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan' >&2; exit 2 ;;
+*) echo 'usage: scripts/vm setup|build|test|pressure|stress|saturation|benchmark|apps|diagnostic|kcsan|x86' >&2; exit 2 ;;
 esac
