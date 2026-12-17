@@ -1,4 +1,7 @@
-# evictfs and tmpfs benchmark
+# evictfs and tmpfs microbenchmarks
+
+For the cache hit rate and latency comparison under memory pressure, see
+[evictfs and the userspace eviction daemon](sidebyside/README.md).
 
 Run `make benchmark` from the project root after `make setup`. Use the dedicated
 Lima guest, with no other tests running. The target replaces the files under
@@ -85,8 +88,9 @@ module. With 4 KiB appends the change was −0.5%. See [write semantics](../WRIT
 ## Memory pressure
 
 These results predate page-based shrinker accounting. The shrinker then
-counted objects, so reclaim freed 128 objects at a time. See
-`make neighbors` in the main README for current behavior.
+counted objects, so reclaim freed 128 objects at a time. See the
+[neighbors test](../docs/testing.md#next-to-tmpfs-ramfs-and-disk-cache)
+for current behavior.
 
 The [separate pressure test](results/pressure.csv) mounted both filesystems in
 the same guest and alternated population order across four trials. Each had

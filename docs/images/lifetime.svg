@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="204" viewBox="0 0 880 204" role="img" aria-labelledby="title description">
+  <title id="title">Lifetime of a cached file</title>
+  <desc id="description">A writer publishes a complete file. It stays pinned while open or mapped. The last release makes it idle. An open pins it again. Eviction removes an idle file and subsequent opens miss.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1l7 4-7 4" stroke="#52637a" stroke-width="1.7" stroke-linecap="round" fill="none"/>
+    </marker>
+    <g id="file" stroke-width="2" stroke-linejoin="round">
+      <path d="M-26-32h35l17 17v43a5 5 0 0 1-5 5h-42a5 5 0 0 1-5-5z" fill="white"/>
+      <path d="M9-32v17h17" fill="none"/>
+      <path d="M-15-6H14M-15 4H6M-15 14H-3" stroke-linecap="round"/>
+    </g>
+    <style>
+      text {font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill:#42546a; text-anchor:middle}
+      .state {font-size:19px; font-weight:650; fill:#152e43}
+      .call {font: 15px ui-monospace, "SFMono-Regular", Consolas, monospace}
+    </style>
+  </defs>
+  <rect width="880" height="204" fill="#f6f8fb" rx="14"/>
+  <g stroke="#52637a" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M148 88H280"/><path d="M380 88H510"/><path d="M607 88H738"/>
+    <path d="M554 45V36Q554 22 540 22H489" marker-end="none"/><path d="M390 22H340Q326 22 326 36V45"/>
+  </g>
+  <text x="440" y="27" class="call">open()</text>
+  <text x="214" y="75">publish</text>
+  <text x="445" y="75">last release</text>
+  <text x="672" y="75">evict</text>
+  <g transform="translate(98 88)" stroke="#52637a">
+    <use href="#file"/>
+    <path d="M5 26l3-10 23-23q3-3 6 0l3 3q3 3 0 6L16 25l-11 3z" fill="#d5dfe9" stroke-width="2"/>
+    <path d="M28-4l9 9M8 16l8 9" fill="none" stroke-width="2"/>
+  </g>
+  <g transform="translate(326 88)" stroke="#006c61">
+    <use href="#file"/>
+    <path d="M13 12V6a10 10 0 0 1 20 0v6" fill="#f6f8fb" stroke-width="3"/>
+    <rect x="7" y="10" width="32" height="24" rx="5" fill="#00796b"/>
+    <path d="M23 20v5" stroke="white" stroke-linecap="round" stroke-width="3"/>
+  </g>
+  <g transform="translate(554 88)" stroke="#285b9d">
+    <use href="#file"/>
+    <circle cx="23" cy="18" r="16" fill="#dfeeff" stroke-width="2"/>
+    <path d="M23 8v10l7 4" stroke-linecap="round" fill="none" stroke-width="2.5"/>
+  </g>
+  <g transform="translate(782 88)" stroke-width="2">
+    <path d="M-26-32h35l17 17v43a5 5 0 0 1-5 5h-42a5 5 0 0 1-5-5z" stroke="#8290a3" stroke-dasharray="5 4" fill="none"/>
+    <path d="M-9-7L9 11M9-7L-9 11" stroke="#52637a" stroke-linecap="round"/>
+  </g>
+  <text x="98" y="151" class="state">Private</text>
+  <text x="326" y="151" class="state">Pinned</text>
+  <text x="554" y="151" class="state">Idle</text>
+  <text x="782" y="151" class="state">Evicted</text>
+  <text x="98" y="176">Writer only</text>
+  <text x="326" y="176">Open or mapped</text>
+  <text x="554" y="176">Can be reclaimed</text>
+  <text x="782" y="176" class="call">ENOENT</text>
+</svg>

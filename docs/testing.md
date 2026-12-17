@@ -1,0 +1,187 @@
+# Building and testing evictfs
+
+[Getting started](../README.md) · [Mount reference](reference.md) · [Benchmarks](../bench/README.md)
+
+## Run on Apple Silicon
+
+Install Lima and use a dedicated instance named evictfs. The scripts use Apple's
+Virtualization framework, Debian 13 ARM64, four CPUs, 3 GiB of RAM and an 8 GiB
+sparse disk. They copy the sources into the guest without mounting host paths.
+Tested with Lima 2.3.0 and Debian Linux 6.12.115+deb13.1-cloud-arm64.
+
+```sh
+make setup     # provision the guest and install matching Linux headers once
+make build     # build evictfs.ko in the guest
+make test      # build, load, mount, exercise, unmount and unload
+make pressure  # guest-wide pressure and isolated cgroup v2 tests
+make apps      # run stock DuckDB cache_httpfs and NGINX in the guest
+make stress    # 30 seconds by default, or STRESS_SECONDS=300 make stress
+make saturation # concurrent stress at the page and file limits
+make benchmark # run paired tmpfs comparisons and the shared-pressure test
+make diagnostic # build and boot a separate kernel with KASAN and lockdep
+make kcsan     # rebuild with KCSAN and lockdep instead of KASAN
+make x86       # cross-build and boot an x86-64 KASAN and lockdep kernel (no MEMCG)
+make dcache-control # boot the KCSAN kernel with a tmpfs-only workload, no module
+make soak      # three cgroups for 300 seconds, or SOAK_SECONDS=1800 make soak
+make edges     # page pins across publication and eviction, large and sparse objects
+make neighbors # beside tmpfs, ramfs and disk cache under guest and cgroup pressure
+make stop      # release guest RAM
+```
+
+Build and test targets restart a stopped VM. Run tests only in this disposable
+guest. They use guest root, load unsigned kernel code and request guest-wide
+slab reclaim with drop_caches=2. The pressure case separately creates 768
+idle 2 MiB files and grows an anonymous working set until Linux starts evicting
+objects. The exact number reclaimed varies. The sanitizer targets build their own kernels.
+Run one target at a time. The regular targets use the same module and guest.
+
+The [userspace eviction benchmark](../bench/sidebyside/README.md) needs a
+separate 8 GiB guest. The default 3 GiB VM is too small.
+
+## Test coverage
+
+The integration suite checks private construction, abandonment, immutable
+publication, duplicate names, sparse files, page boundaries, inherited
+mappings, dup, O_PATH, private copy-on-write and sendfile. It also races
+publication against writable mappings and pwrite. For two fully faulted
+1 MiB mappings, the suite checks that each reports 1 MiB RSS and 512 KiB PSS
+in `/proc/self/smaps`. This checks sharing between mappings. It cannot rule
+out unrelated kernel allocations.
+
+The stress workload runs two publishers and four readers over the same 32
+names. A monitor checks directory listings and counters while another thread
+requests reclaim. Readers check the payload and inode identity across open and
+mmap. At the end, userspace operation counts must match filesystem statistics.
+A second mount cycles independently, then races cross-directory publication
+and reads against moving a subtree, removing empty directories and reclaim.
+The suite finishes with repeated module reloads. `make saturation` runs the
+same jobs with a 256 KiB flat cache and a 12-file staging cache. It checks
+that quota evictions occur, sampled usage stays in bounds, all quota
+returns at teardown and rejected requests match the counters. Both stress targets accept
+`STRESS_SECONDS`.
+
+The normal suite checks that freeze returns EOPNOTSUPP and that a mapping
+survives lazy unmount and reclaim. `make pressure` also writes 257 MiB
+through a 24 MiB cache while holding a mapping. It tests a 20 MiB cgroup
+with `memory.high` set to 12 MiB and a 16 MiB cgroup with only a hard limit.
+A separate test tries to write an object larger than the hard limit.
+`make soak` runs three writers in separate 24 MiB cgroups against one
+128 MiB staging mount for `SOAK_SECONDS` (default 300). Each holds a
+mapping and reads its sibling's files. The test fails on any memory.max,
+OOM or quota event, checks every publication against evictions, and
+verifies all reservations return after the cgroups are removed.
+The NGINX test cycles distinct responses through a 4 MiB mount in flat and
+hashed layouts and checks the bytes and origin request count.
+
+The diagnostic target downloads Debian Linux 6.12 sources in the guest and
+builds a minimal ARM64 kernel with generic KASAN, lockdep and DEBUG_VM. It
+boots a diskless QEMU machine using a small C test as PID 1. This exercises
+module lifetime, publication, mappings and concurrent reclaim independently of
+the Python suite. It does not change the normal guest kernel or bootloader.
+The guest retains build artifacts and the log in `~/evictfs-debug/console.log`.
+
+### Race diagnostics
+
+`make kcsan` switches the same guest source tree to KCSAN with the kernel's
+default report filters. Switching sanitizers takes a kernel rebuild.
+`KCSAN_UNFILTERED=1 make kcsan` disables the assumptions about aligned
+writes and value changes. Both modes stop and fail on the first reported
+race.
+
+`KCSAN_COLLECT=1` keeps the kernel running past reports, then runs
+`tests/kcsan_triage.py` on the console. The run fails if either racing
+access has an evictfs function as its top frame. Reports in core kernel
+code are listed, marked `via-evictfs` when an evictfs frame appears deeper
+in the stack. Any non-KCSAN BUG, WARNING, lockdep report or oops still
+fails. `KCSAN_SKIP_WATCH=500` samples about eight times more often than
+the default of 4000, matching `make dcache-control`.
+
+```sh
+KCSAN_UNFILTERED=1 KCSAN_COLLECT=1 KCSAN_SKIP_WATCH=500 make kcsan
+```
+
+On Linux 6.12.122 the strict-mode reports involved concurrent access to
+dcache hash bucket heads in generic VFS code. A tmpfs-only control without the
+module, on the same kernel build, logged eight reports of the same family.
+See [the full analysis, traces and run log](kcsan-dcache-race.md).
+Sampling means a clean run cannot rule out a race in evictfs itself.
+
+## Next to tmpfs, ramfs and disk cache
+
+`make neighbors` fills tmpfs and ramfs with 256 MiB each, evictfs with
+768 MiB of idle 2 MiB objects plus a mapped and an open object, and reads a
+512 MiB ext4 file into the page cache. A process then allocates 16 MiB at a
+time until it holds more than MemAvailable at the start. A second phase
+repeats this inside a 768 MiB cgroup holding tmpfs, ramfs and evictfs data.
+The test fails on an OOM kill, damaged tmpfs, ramfs, mapped or open data, or
+if one 16 MiB step gives back more than a fifth of the idle evictfs data
+while at least 128 MiB is idle.
+
+| Measure | Counting objects | Counting pages |
+|---|---:|---:|
+| Largest step in guest | 256 MiB (33-100%) | 28 MiB (6%) |
+| Guest steps with eviction | 3 of 114 | 61 of 116 |
+| Largest step in cgroup | 256 MiB (100%) | 16 MiB (11%) |
+| Cgroup objects evicted for a 193 MiB overage | 128 of 128 | 98 of 128 |
+
+Under guest-wide pressure, evictfs and the disk cache shrink together.
+tmpfs and ramfs data, the mapped object and the open object stay intact in
+both phases. Neither phase triggers the OOM killer.
+
+Before cgroup-aware reclaim, a Python worker in a 16 MiB cgroup writing
+to a 24 MiB mount was killed on a userspace copy-on-write fault after file pages
+consumed nearly the entire allowance. The isolated C test preallocates
+its userspace buffer outside the cgroup. It verifies a short write,
+sticky ENOMEM, rejected publication and quota recovery. That test cannot
+guarantee process survival. Keep the origin available and handle failed
+cache fills by bypassing the cache.
+
+## Verification on ARM64
+
+These are individual runs at different stages of development. They do not
+establish a production support matrix. Multi-day runs, more kernel versions,
+RDMA hardware and broader fault injection remain open.
+
+A 30-minute `make soak` run on Linux 6.12.115 completed 15,216,283
+publications across three 24 MiB cgroups sharing a 128 MiB staging mount.
+Cgroup-local reclaim performed 15,216,263 evictions while each worker kept
+a mapping intact. No group reached memory.max or triggered the OOM killer,
+no quota eviction or failure occurred, and every reservation returned
+after teardown. The kernel log was clean.
+
+With cgroup-aware reclaim, a Python worker under a 16 MiB memory.max with
+no memory.high wrote 257 MiB through a 24 MiB mount. It reached the hard
+limit 19 times and reclaim resolved each one without an OOM kill. This is
+the layout that previously killed the worker. A single object larger than
+its cgroup still fails with ENOMEM, because a builder's pages cannot be
+evicted.
+
+A 60-second saturation run with capacity eviction on Linux 6.12.115
+completed 1,170,309 flat-cache publications with 916,045 quota evictions
+and 60 rejected page reservations. The staging workload completed
+1,738,239 publications across directories with 959,430 quota evictions
+and no rejected creates. Results vary with scheduling. A busy directory
+can still cause a transient ENOSPC. Both NGINX layouts passed 33 fills
+and 33 immediate hits apiece during turnover without explicit reclaim.
+
+With directory support, the 60-second stress test on Debian Linux
+6.12.115 completed 2,048,872 cross-directory publications, 2,969,429
+reads, 395,250 subtree moves and 136,190 directory removal cycles.
+The pressure test evicted 128 of 768 idle files across two subtrees.
+Both flat NGINX and `levels=1:2` returned MISS, HIT, MISS, HIT with
+reclaim between pairs. The separate diagnostic kernel passed three
+iterations with KASAN and lockdep enabled. These are bounded checks.
+
+Before directory support, the integration suite passed ten consecutive runs
+on Debian Linux 6.12.115.
+One 90-second run recorded 917,838 reader hits, 934,737 misses and 396,487
+evictions, matching the independent userspace totals. The pressure test
+evicted 128 of 768 idle objects while retaining an open file and the most
+recently accessed idle object. Counts vary across runs. Linux 6.12.122
+passed the separate diagnostic test with no KASAN or lockdep reports.
+
+An earlier implementation undercounted misses because concurrent opens
+could reuse a negative directory entry, including during publication.
+The lookup path now returns ENOENT directly for ordinary misses and hashes a
+new name only after its inode is attached. Keep the exact counter comparisons
+in the stress suite to catch regressions.

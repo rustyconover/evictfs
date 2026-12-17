@@ -121,7 +121,7 @@ start again with a new `O_TMPFILE`. Retrying the suffix cannot repair it.
 
 - evictfs checks the requested extension against the mount's logical page
   budget after Linux resolves the append offset. A full mount attempts
-  [whole-file eviction](README.md#capacity-limits). If the reservation
+  [whole-file eviction](docs/reference.md#capacity-limits). If the reservation
   still fails, the write returns `ENOSPC` before copying bytes. Growing a file with
   `ftruncate()` can also fail with `ENOSPC`. The file count limit applies
   at creation, before there is a builder to close.
