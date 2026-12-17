@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Experimental, single-directory object cache for Linux 6.12. */
+/* Experimental object cache for Linux 6.12. */
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
@@ -21,16 +21,15 @@ struct cache_stats {
 
 struct cache {
 	struct shrinker *shrinker;
-	struct inode *dir;
-	spinlock_t lock; /* protects LRU, count, and object state */
+	struct inode *root; /* excluded from the directory limit */
+	spinlock_t lock; /* both lists, object state, counters and quotas */
 	struct list_head lru;
-	/* The directory inode lock protects temporary names and their list. */
 	struct list_head staging;
 	unsigned long staged;
 	char suffix[NAME_MAX + 1];
 	unsigned long count;
 	struct cache_stats stats;
-	u64 max_pages, used_pages, max_files, used_files;
+	u64 max_pages, used_pages, max_files, used_files, max_dirs, dirs;
 };
 
 struct cache_attr {
@@ -568,7 +567,9 @@ static int cache_link(struct dentry *src, struct inode *dir, struct dentry *dst)
 	int ret;
 
 	/* Only unnamed builders can publish via linkat. */
-	if (inode->i_nlink || cache_temporary(c, dst->d_name.name, dst->d_name.len))
+	if (inode->i_nlink)
+		return -EMLINK;
+	if (cache_temporary(c, dst->d_name.name, dst->d_name.len))
 		return -EPERM;
 	ret = cache_seal(inode);
 	if (ret)
@@ -581,7 +582,7 @@ static int cache_link(struct dentry *src, struct inode *dir, struct dentry *dst)
 	return 0;
 }
 
-/* The VFS holds the parent and victim inode locks for unlink/replacement. */
+/* Caller holds the actual parent inode lock and c->lock. */
 static void cache_forget(struct cache *c, struct object *obj)
 {
 	if (obj->state == PUBLISHED) {
@@ -607,37 +608,75 @@ static int cache_unlink(struct inode *dir, struct dentry *d)
 	return simple_unlink(dir, d);
 }
 
-/* A closed stage is still needed between close, setxattr and rename.
- * Reclaim only after its creating process exits and all references drain.
- * The exclusive directory lock serializes list and namespace changes.
+/*
+ * Select from a mount-wide list, pin the dentry, then drop c->lock before
+ * taking any inode lock. VFS operations acquire those locks in the opposite
+ * order. Recheck membership, parent and references after trylock, since
+ * rename, replacement or open could have won the race.
+ *
+ * Create and rmdir already hold one directory lock. In that case never
+ * acquire another directory lock, even for an abandoned temporary file.
  */
-static unsigned long cache_reap(struct cache *c, unsigned long limit)
+static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held)
 {
+	struct list_head *head = staged ? &c->staging : &c->lru;
+	struct dentry *d, *parent;
+	struct inode *dir;
 	struct object *obj;
-	unsigned long freed = 0;
+	bool removed = false;
 
-	limit = min(limit, c->staged);
-	while (limit--) {
-		struct dentry *d;
-
-		obj = list_first_entry(&c->staging, struct object, idle);
-		d = obj->name;
-		list_move_tail(&obj->idle, &c->staging);
-		if (pid_has_task(obj->creator, PIDTYPE_TGID))
-			continue;
-		spin_lock(&d->d_lock);
-		if (d_count(d) != 1) {
-			spin_unlock(&d->d_lock);
-			continue;
-		}
-		__d_drop(d);
-		spin_unlock(&d->d_lock);
-		list_del_init(&obj->idle);
-		c->staged--;
-		simple_unlink(c->dir, d);
-		freed++;
+	spin_lock(&c->lock);
+	obj = list_first_entry_or_null(head, struct object, idle);
+	if (!obj) {
+		spin_unlock(&c->lock);
+		return false;
 	}
-	return freed;
+	list_move_tail(&obj->idle, head);
+	if (staged && pid_has_task(obj->creator, PIDTYPE_TGID)) {
+		spin_unlock(&c->lock);
+		return false;
+	}
+	d = dget(obj->name);
+	spin_unlock(&c->lock);
+
+	parent = dget_parent(d);
+	dir = d_inode(parent);
+	if (held ? dir != held : !inode_trylock(dir))
+		goto out;
+
+	spin_lock(&c->lock);
+	spin_lock(&d->d_lock);
+	/* Only the namespace pin and our own reference may remain. */
+	if (d->d_parent == parent && !d_unhashed(d) && d_count(d) == 2 &&
+	    obj->name == d && !obj->opens &&
+	    obj->state == (staged ? BUILDING : PUBLISHED)) {
+		__d_drop(d);
+		cache_forget(c, obj);
+		if (!staged) {
+			c->stats.evictions++;
+			c->stats.evicted_bytes += obj->size;
+		}
+		removed = true;
+	}
+	spin_unlock(&d->d_lock);
+	spin_unlock(&c->lock);
+	if (removed)
+		simple_unlink(dir, d);
+	if (!held)
+		inode_unlock(dir);
+out:
+	dput(d);
+	dput(parent);
+	return removed;
+}
+
+static void cache_reap(struct cache *c, struct inode *dir, unsigned long limit)
+{
+	limit = min(limit, READ_ONCE(c->staged));
+	while (limit--) {
+		cache_reclaim_one(c, true, dir);
+		cond_resched();
+	}
 }
 
 static int cache_create(struct mnt_idmap *idmap, struct inode *dir,
@@ -649,15 +688,17 @@ static int cache_create(struct mnt_idmap *idmap, struct inode *dir,
 
 	if (!cache_temporary(c, d->d_name.name, d->d_name.len))
 		return -EACCES;
-	cache_reap(c, 8);
+	cache_reap(c, dir, 8);
 	inode = cache_new_inode(idmap, dir, mode);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 	obj = inode->i_private;
 	obj->creator = get_pid(task_tgid(current));
 	obj->name = dget(d);
+	spin_lock(&c->lock);
 	list_add_tail(&obj->idle, &c->staging);
 	c->staged++;
+	spin_unlock(&c->lock);
 	d_instantiate(d, inode);
 	if (d_unhashed(d))
 		d_rehash(d);
@@ -673,11 +714,14 @@ static int cache_rename(struct mnt_idmap *idmap, struct inode *dir,
 	struct inode *inode = d_inode(src);
 	struct object *obj = inode->i_private;
 	struct inode *victim = d_inode(dst);
-	struct pid *creator = obj->creator;
+	struct pid *creator;
 	int ret;
 
 	if (flags & ~RENAME_NOREPLACE)
 		return -EINVAL;
+	if (d_is_dir(src))
+		return -EPERM;
+	creator = obj->creator;
 	if (dir != new_dir || creator != task_tgid(current) ||
 	    cache_temporary(c, dst->d_name.name, dst->d_name.len))
 		return -EPERM;
@@ -763,20 +807,77 @@ static struct dentry *cache_lookup(struct inode *dir, struct dentry *d,
 	return ERR_PTR(-ENOENT);
 }
 
+static void cache_init_dir(struct mnt_idmap *idmap, struct inode *dir,
+			   struct inode *parent, umode_t mode);
+
+static int cache_mkdir(struct mnt_idmap *idmap, struct inode *parent,
+		       struct dentry *d, umode_t mode)
+{
+	struct cache *c = parent->i_sb->s_fs_info;
+	struct inode *dir = new_inode(parent->i_sb);
+
+	if (!dir)
+		return -ENOMEM;
+	spin_lock(&c->lock);
+	if (c->max_dirs && c->dirs >= c->max_dirs) {
+		spin_unlock(&c->lock);
+		iput(dir);
+		return -ENOSPC;
+	}
+	c->dirs++;
+	spin_unlock(&c->lock);
+
+	cache_init_dir(idmap, dir, parent, mode);
+	inc_nlink(parent);
+	dget(d); /* simple_rmdir drops the namespace pin */
+	d_instantiate(d, dir);
+	if (d_unhashed(d))
+		d_rehash(d);
+	inode_set_mtime_to_ts(parent, inode_set_ctime_current(parent));
+	return 0;
+}
+
+static int cache_rmdir(struct inode *parent, struct dentry *d)
+{
+	struct cache *c = parent->i_sb->s_fs_info;
+
+	/* A dead writer's hidden stage should not strand its directory. */
+	if (READ_ONCE(c->staged) && !simple_empty(d))
+		cache_reap(c, d_inode(d), ULONG_MAX);
+	return simple_rmdir(parent, d);
+}
+
 static const struct inode_operations dir_iops = {
 	.lookup = cache_lookup,
+	.mkdir = cache_mkdir,
+	.rmdir = cache_rmdir,
 	.tmpfile = cache_tmpfile,
 	.link = cache_link,
 };
 
 static const struct inode_operations staging_dir_iops = {
 	.lookup = cache_lookup,
+	.mkdir = cache_mkdir,
+	.rmdir = cache_rmdir,
 	.tmpfile = cache_tmpfile,
 	.create = cache_create,
 	.rename = cache_rename,
 	.unlink = cache_unlink,
 	.link = cache_link,
 };
+
+static void cache_init_dir(struct mnt_idmap *idmap, struct inode *dir,
+			   struct inode *parent, umode_t mode)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+
+	dir->i_ino = get_next_ino();
+	inode_init_owner(idmap, dir, parent, S_IFDIR | mode);
+	simple_inode_init_ts(dir);
+	dir->i_op = c->suffix[0] ? &staging_dir_iops : &dir_iops;
+	dir->i_fop = c->suffix[0] ? &cache_dir_fops : &simple_dir_operations;
+	inc_nlink(dir);
+}
 
 static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
 {
@@ -788,51 +889,25 @@ static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
 static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 {
 	struct cache *c = s->private_data;
-	unsigned long scanned = 0, freed = 0, limit;
+	unsigned long files, stages, i, freed = 0;
 
-	if (!(sc->gfp_mask & __GFP_FS) || !inode_trylock(c->dir))
+	if (!(sc->gfp_mask & __GFP_FS))
 		return SHRINK_STOP;
 
-	/* Leave room to reclaim published files even with many live stages. */
-	scanned = min(sc->nr_to_scan / 2, c->staged);
-	if (!READ_ONCE(c->count))
-		scanned = min(sc->nr_to_scan, c->staged);
-	freed = cache_reap(c, scanned);
 	spin_lock(&c->lock);
 	c->stats.scans++;
-	limit = scanned + min(sc->nr_to_scan - scanned, c->count);
-	while (scanned < limit && !list_empty(&c->lru)) {
-		struct object *obj = list_first_entry(&c->lru, struct object, idle);
-		struct dentry *d = obj->name;
-
-		scanned++;
-		/* Also spare O_PATH handles and lookups already in progress. */
-		spin_lock(&d->d_lock);
-		if (d_count(d) != 1) {
-			spin_unlock(&d->d_lock);
-			list_move_tail(&obj->idle, &c->lru);
-			continue;
-		}
-		__d_drop(d);
-		spin_unlock(&d->d_lock);
-		cache_activate(c, obj);
-		obj->state = EVICTED;
-		c->stats.files--;
-		c->stats.bytes -= obj->size;
-		c->stats.evictions++;
-		c->stats.evicted_bytes += obj->size;
-		spin_unlock(&c->lock);
-
-		/* Drop the namespace reference outside both spinlocks. */
-		simple_unlink(c->dir, d);
-		freed++;
-		cond_resched();
-		spin_lock(&c->lock);
-	}
+	/* Give abandoned stages a share without starving published objects. */
+	stages = min(sc->nr_to_scan / 2, c->staged);
+	files = min(sc->nr_to_scan - stages, c->count);
+	stages = min(sc->nr_to_scan - files, c->staged);
 	spin_unlock(&c->lock);
-	inode_unlock(c->dir);
-	sc->nr_scanned = scanned;
-	return scanned ? freed : SHRINK_STOP;
+	for (i = 0; i < files + stages; i++) {
+		if (cache_reclaim_one(c, i >= files, NULL))
+			freed++;
+		cond_resched();
+	}
+	sc->nr_scanned = i;
+	return i ? freed : SHRINK_STOP;
 }
 
 static void cache_evict_inode(struct inode *inode)
@@ -842,6 +917,13 @@ static void cache_evict_inode(struct inode *inode)
 
 	truncate_inode_pages_final(inode->i_mapping);
 	clear_inode(inode);
+	/* Allocation failures can reach eviction before i_mode is initialized. */
+	if (inode != c->root &&
+	    (inode->i_op == &dir_iops || inode->i_op == &staging_dir_iops)) {
+		spin_lock(&c->lock);
+		c->dirs--;
+		spin_unlock(&c->lock);
+	}
 	if (obj && (c->max_files || c->max_pages)) {
 		spin_lock(&c->lock);
 		c->used_pages -= obj->pages;
@@ -865,10 +947,12 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 	struct cache *c = root->d_sb->s_fs_info;
 	struct cache_stats st;
 	unsigned long idle;
+	u64 dirs;
 
 	spin_lock(&c->lock);
 	st = c->stats;
 	idle = c->count;
+	dirs = c->dirs;
 	spin_unlock(&c->lock);
 	seq_printf(seq, "\n\tevictfs files=%llu pinned_files=%llu idle_files=%lu"
 		   " bytes=%llu pinned_bytes=%llu idle_bytes=%llu"
@@ -876,6 +960,7 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 		   st.files, st.files - idle, idle, st.bytes, st.bytes - st.idle_bytes,
 		   st.idle_bytes, st.hits, st.misses, st.scans, st.evictions,
 		   st.evicted_bytes);
+	seq_printf(seq, " dirs=%llu", dirs);
 	return 0;
 }
 
@@ -934,6 +1019,10 @@ static int cache_options(struct cache *c, char *options)
 			c->max_pages = (value << shift) >> PAGE_SHIFT;
 			if (!c->max_pages)
 				return -EINVAL;
+		} else if (!strncmp(option, "max_dirs=", 9)) {
+			if (c->max_dirs || kstrtou64(option + 9, 10, &value) || !value)
+				return -EINVAL;
+			c->max_dirs = value;
 		} else if (!strncmp(option, "max_files=", 10)) {
 			if (c->max_files || kstrtou64(option + 10, 10, &value) || !value)
 				return -EINVAL;
@@ -969,7 +1058,8 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	sb->s_blocksize_bits = PAGE_SHIFT;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
-	sb->s_max_links = 1;
+	/* cache_link rejects additional hard links to regular files. */
+	sb->s_max_links = UINT_MAX;
 	spin_lock_init(&c->lock);
 	INIT_LIST_HEAD(&c->lru);
 	INIT_LIST_HEAD(&c->staging);
@@ -979,16 +1069,11 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	dir = new_inode(sb);
 	if (!dir)
 		return -ENOMEM;
-	dir->i_ino = get_next_ino();
-	inode_init_owner(&nop_mnt_idmap, dir, NULL, S_IFDIR | 0700);
-	simple_inode_init_ts(dir);
-	dir->i_op = c->suffix[0] ? &staging_dir_iops : &dir_iops;
-	dir->i_fop = c->suffix[0] ? &cache_dir_fops : &simple_dir_operations;
-	inc_nlink(dir);
+	c->root = dir;
+	cache_init_dir(&nop_mnt_idmap, dir, NULL, 0700);
 	sb->s_root = d_make_root(dir);
 	if (!sb->s_root)
 		return -ENOMEM;
-	c->dir = dir;
 	c->shrinker = shrinker_alloc(0, "evictfs-%s", sb->s_id);
 	if (!c->shrinker)
 		return -ENOMEM;

@@ -48,14 +48,15 @@ else
     if [[ $mode == pressure ]]; then export PRESSURE=1; fi
     python3 -u tests/cache.py "$dir"
     python3 -u tests/writes.py "$dir"
-    for opt in size=0 size=1 size=18446744073709551615G max_files=0 size=4M,size=8M staging_suffix= staging_suffix=/tmp staging_suffix=.a,staging_suffix=.b; do
+    for opt in size=0 size=1 size=18446744073709551615G max_files=0 max_dirs=0 max_dirs=1,max_dirs=2 size=4M,size=8M staging_suffix= staging_suffix=/tmp staging_suffix=.a,staging_suffix=.b; do
         if mount -t evictfs -o "$opt" none "$aux" 2>/dev/null; then
             echo "invalid mount option accepted: $opt" >&2
             exit 1
         fi
     done
-    mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8" none "$aux"
+    mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8,max_dirs=4" none "$aux"
     python3 -u tests/limits.py "$aux"
+    python3 -u tests/directories.py "$aux"
     umount "$aux"
     mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8,staging_suffix=.tmp" none "$aux"
     python3 -u tests/staging.py "$aux"
