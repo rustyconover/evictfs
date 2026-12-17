@@ -84,6 +84,10 @@ module. With 4 KiB appends the change was −0.5%. See [write semantics](../WRIT
 
 ## Memory pressure
 
+These results predate page-based shrinker accounting. The shrinker then
+counted objects, so reclaim freed 128 objects at a time. See
+`make neighbors` in the main README for current behavior.
+
 The [separate pressure test](results/pressure.csv) mounted both filesystems in
 the same guest and alternated population order across four trials. Each had
 256 idle 2 MiB files and one mapped 2 MiB file with its descriptor closed.

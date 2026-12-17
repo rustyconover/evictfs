@@ -4,6 +4,7 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/list_lru.h>
+#include <linux/swap.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/namei.h>
@@ -680,7 +681,7 @@ static enum lru_status cache_pick(struct list_head *item, struct list_lru_one *l
  */
 static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
 					     struct inode *held, enum reclaim_reason reason,
-					     struct shrink_control *sc)
+					     struct shrink_control *sc, unsigned long *pages)
 {
 	struct list_head *head = staged ? &c->staging : &c->lru;
 	struct dentry *d, *parent;
@@ -745,8 +746,12 @@ static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
 	}
 	spin_unlock(&d->d_lock);
 	spin_unlock(&c->lock);
-	if (result == CACHE_REMOVED)
+	if (result == CACHE_REMOVED) {
+		/* Published mappings are immutable, so this is stable. */
+		if (pages)
+			*pages = READ_ONCE(d_inode(d)->i_mapping->nrpages);
 		simple_unlink(dir, d);
+	}
 	if (dir != held)
 		inode_unlock(dir);
 out:
@@ -828,7 +833,7 @@ retry:
 			break;
 		}
 		spin_unlock(&c->lock);
-		if (cache_reclaim_one(c, staged, held, reason, NULL) == CACHE_BUSY)
+		if (cache_reclaim_one(c, staged, held, reason, NULL, NULL) == CACHE_BUSY)
 			busy = true;
 		cond_resched();
 		spin_lock(&c->lock);
@@ -842,7 +847,7 @@ static void cache_reap(struct cache *c, struct inode *dir, unsigned long limit)
 {
 	limit = min(limit, READ_ONCE(c->staged));
 	while (limit--) {
-		cache_reclaim_one(c, true, dir, REAP_STAGE, NULL);
+		cache_reclaim_one(c, true, dir, REAP_STAGE, NULL, NULL);
 		cond_resched();
 	}
 }
@@ -1053,17 +1058,35 @@ static void cache_init_dir(struct mnt_idmap *idmap, struct inode *dir,
 	inc_nlink(dir);
 }
 
+/*
+ * Report and reclaim in pages, not objects. Reclaim sizes each scan from
+ * the count and the priority, and calls in batches of SHRINK_BATCH units.
+ * Counting objects made one batch of 128 large objects give back far more
+ * memory than requested.
+ *
+ * list_lru only counts entries per memcg and node, so estimate pages with
+ * the mount-wide mean idle size. That uses logical lengths, which overstate
+ * sparse objects. It only changes how often reclaim calls us: each scan
+ * stops once it has freed the requested number of resident pages.
+ */
 static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
 {
 	struct cache *c = s->private_data;
+	unsigned long items = list_lru_shrink_count(&c->pressure, sc);
+	unsigned long idle = READ_ONCE(c->count);
+	u64 mean;
 
-	return list_lru_shrink_count(&c->pressure, sc) ?: SHRINK_EMPTY;
+	if (!items)
+		return SHRINK_EMPTY;
+	mean = idle ? READ_ONCE(c->stats.idle_bytes) / idle : 0;
+	mean = max_t(u64, 1, DIV_ROUND_UP_ULL(mean, PAGE_SIZE));
+	return items * min_t(u64, mean, ULONG_MAX / items);
 }
 
 static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 {
 	struct cache *c = s->private_data;
-	unsigned long budget, i, freed = 0;
+	unsigned long budget, i, pages, freed = 0;
 
 	if (!(sc->gfp_mask & __GFP_FS))
 		return SHRINK_STOP;
@@ -1071,13 +1094,35 @@ static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 	spin_lock(&c->lock);
 	c->stats.scans++;
 	spin_unlock(&c->lock);
-	budget = min(sc->nr_to_scan, list_lru_shrink_count(&c->pressure, sc));
-	for (i = 0; i < budget; i++) {
-		if (cache_reclaim_one(c, false, NULL, VM_SCAN, sc) == CACHE_REMOVED)
-			freed++;
+	/* Visit each candidate at most once per call. */
+	budget = list_lru_shrink_count(&c->pressure, sc);
+	for (i = 0; i < budget && freed < sc->nr_to_scan; i++) {
+		/*
+		 * Memcg reclaim never credits shrinker progress, so with no
+		 * other reclaimable memory it lowers priority to zero and asks
+		 * for every object. reclaim_state still accumulates what this
+		 * pass freed. Stop once that covers a batch. The charge path
+		 * then sees the uncharged margin and retries. Global reclaim
+		 * resets the counter after each node pass.
+		 */
+		if (current->reclaim_state &&
+		    current->reclaim_state->reclaimed >= sc->nr_to_scan)
+			break;
+		pages = 0;
+		if (cache_reclaim_one(c, false, NULL, VM_SCAN, sc, &pages) == CACHE_REMOVED) {
+			/*
+			 * The final dput truncated the mapping. Report the pages
+			 * as reclaim progress, like the inode shrinker does, or
+			 * reclaim keeps raising pressure and empties the cache.
+			 * External references such as pipe buffers can delay a
+			 * few of them.
+			 */
+			mm_account_reclaimed_pages(pages);
+			freed += max(pages, 1UL);
+		}
 		cond_resched();
 	}
-	sc->nr_scanned = i;
+	sc->nr_scanned = sc->nr_to_scan;
 	return i ? freed : SHRINK_STOP;
 }
 

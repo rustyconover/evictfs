@@ -26,6 +26,7 @@ make x86       # cross-build and boot an x86-64 KASAN and lockdep kernel (no MEM
 make dcache-control # boot the KCSAN kernel with a tmpfs-only workload, no module
 make soak      # three cgroups for 300 seconds, or SOAK_SECONDS=1800 make soak
 make edges     # page pins across publication and eviction, large and sparse objects
+make neighbors # beside tmpfs, ramfs and disk cache under guest and cgroup pressure
 make stop      # release guest RAM
 ```
 
@@ -95,6 +96,41 @@ keyed by the memory cgroup and node that charged its pages. Reclaim inside
 a cgroup evicts that cgroup's idle files first and leaves other groups'
 files alone. Quota-driven eviction at the mount's `size` or `max_files`
 limits still uses the mount-wide LRU, regardless of cgroup.
+
+The shrinker reports and frees memory in pages, not objects. Reclaim sizes
+each request from that count, and each scan stops once it has freed the
+requested pages. The count uses the mean idle size per mount, so sparse
+objects overstate it. Freed pages are reported as reclaim progress.
+
+Linux 6.12 does not credit shrinker progress to memory-cgroup reclaim.
+When a cgroup has nothing else reclaimable, such as tmpfs, ramfs or
+anonymous memory without swap, each reclaim falls to priority zero and asks
+every shrinker for all of its objects. evictfs stops once the current pass
+has freed one scan batch. The charge then succeeds from the freed margin.
+`memory.reclaim` cannot see evictfs progress, so proactive reclaim through
+that file may report less than was freed.
+
+### Next to tmpfs, ramfs and disk cache
+
+`make neighbors` fills tmpfs and ramfs with 256 MiB each, evictfs with
+768 MiB of idle 2 MiB objects plus a mapped and an open object, and reads a
+512 MiB ext4 file into the page cache. A process then allocates 16 MiB at a
+time until it holds more than MemAvailable at the start. A second phase
+repeats this inside a 768 MiB cgroup holding tmpfs, ramfs and evictfs data.
+The test fails on an OOM kill, damaged tmpfs, ramfs, mapped or open data, or
+if one 16 MiB step gives back more than a fifth of the idle evictfs data
+while at least 128 MiB is idle.
+
+| Measure | Counting objects | Counting pages |
+|---|---:|---:|
+| Guest: largest single give-back | 256 MiB (33-100%) | 28 MiB (6%) |
+| Guest: steps that evicted | 3 of 114 | 61 of 116 |
+| Cgroup: largest single give-back | 256 MiB (100%) | 16 MiB (11%) |
+| Cgroup: objects evicted for a 193 MiB overage | 128 of 128 | 98 of 128 |
+
+Under guest-wide pressure, evictfs and the disk cache shrink together.
+tmpfs and ramfs data, the mapped object and the open object stay intact in
+both phases. Neither phase triggers the OOM killer.
 
 Before cgroup-aware reclaim, a Python worker in a 16 MiB cgroup writing
 to a 24 MiB mount was killed on a userspace copy-on-write fault after file pages
