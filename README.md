@@ -59,9 +59,20 @@ loading the module and creating the mountpoint.
   with `statvfs` from any directory on the mount.
 - `max_dirs` limits the number of live directories below the root. Removed
   directories still held open count until the last reference is released.
-- Requests exceeding a limit return ENOSPC. Hitting the ceiling does
-  not trigger synchronous eviction. Existing readers keep their pins.
-  Truncating a builder or destroying an inode releases its reservation.
+
+When a create would exceed `max_files`, or growth would exceed `size`, the
+caller tries to make room on that mount. It checks abandoned stages first,
+then idle published files in order of final close. Page requests skip empty
+files. The scan budget is the initial candidate count. The caller retries
+the reservation after each candidate. Slow scans serialize per mount and
+can add latency. Other operations may use newly released space first.
+
+Objects larger than the entire page budget fail without a page scan.
+Open files, mappings and live stages stay protected. Busy names, O_PATH
+references and contended directory locks can prevent eviction. If the
+scan cannot free enough, the request returns ENOSPC. A failed fill can
+still evict other objects. Directory limits never trigger file eviction.
+Truncating a builder or destroying an inode releases its reservation.
 
 See the [benchmark method and measurements](bench/README.md) and
 [interactive comparison](bench/results/comparison.html).
@@ -81,7 +92,10 @@ Each evictfs mount reports a separate snapshot.
   O_PATH handles and creation requests for missing names.
 - `dirs` counts live non-root directory inodes against the directory quota.
 - `scans` counts shrinker passes. `evictions` and `evicted_bytes` count
-  published files removed by the shrinker.
+  published files removed by either memory pressure or capacity reclaim.
+- `quota_evictions` is the subset removed to make room for a reservation.
+  `quota_failures` counts file and page reservations that returned ENOSPC.
+  `reaped` counts abandoned stages removed by any cleanup path.
 
 ## Test coverage
 

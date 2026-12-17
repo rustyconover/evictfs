@@ -17,13 +17,16 @@
 struct cache_stats {
 	u64 files, bytes, idle_bytes;
 	u64 hits, misses, scans, evictions, evicted_bytes;
+	u64 quota_evictions, quota_failures, reaped;
 };
 
 struct cache {
 	struct shrinker *shrinker;
 	struct inode *root; /* excluded from the directory limit */
 	spinlock_t lock; /* both lists, object state, counters and quotas */
+	struct mutex reclaim_lock; /* serialize competing quota scans */
 	struct list_head lru;
+	u64 idle_pages;
 	struct list_head staging;
 	unsigned long staged;
 	char suffix[NAME_MAX + 1];
@@ -54,6 +57,7 @@ static void cache_idle(struct cache *c, struct object *obj)
 {
 	list_add_tail(&obj->idle, &c->lru);
 	c->count++;
+	c->idle_pages += obj->pages;
 	c->stats.idle_bytes += obj->size;
 }
 
@@ -61,6 +65,7 @@ static void cache_activate(struct cache *c, struct object *obj)
 {
 	list_del_init(&obj->idle);
 	c->count--;
+	c->idle_pages -= obj->pages;
 	c->stats.idle_bytes -= obj->size;
 }
 
@@ -103,32 +108,22 @@ static int cache_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
-/*
- * Reserve logical pages before growing a private object. Sparse holes must
- * count too: a writable mapping can populate them without another write().
- * The inode lock serializes changes to an object's size. Only take the
- * mount lock for the accounting, never while allocating or freeing pages.
+/* A NULL object requests a new file slot. Otherwise the builder's inode
+ * lock stabilizes its existing reservation throughout growth or rollback.
  */
+static int cache_reserve(struct cache *c, struct object *obj, u64 pages,
+			 struct inode *held);
+
+/* Reserve sparse holes too. A shared mapping can populate them later. */
 static int cache_charge(struct inode *inode, loff_t length)
 {
 	struct cache *c = inode->i_sb->s_fs_info;
 	struct object *obj = inode->i_private;
-	u64 pages;
+	u64 pages = DIV_ROUND_UP((u64)length, PAGE_SIZE);
 
-	if (!c->max_pages)
+	if (!c->max_pages || pages == obj->pages)
 		return 0;
-	pages = DIV_ROUND_UP((u64)length, PAGE_SIZE);
-	if (pages == obj->pages)
-		return 0;
-	spin_lock(&c->lock);
-	if (pages > c->max_pages - c->used_pages + obj->pages) {
-		spin_unlock(&c->lock);
-		return -ENOSPC;
-	}
-	c->used_pages = c->used_pages - obj->pages + pages;
-	obj->pages = pages;
-	spin_unlock(&c->lock);
-	return 0;
+	return cache_reserve(c, obj, pages, NULL);
 }
 
 /*
@@ -459,7 +454,7 @@ static int cache_write_begin(struct file *file, struct address_space *mapping,
 }
 
 static struct inode *cache_new_inode(struct mnt_idmap *idmap, struct inode *dir,
-				     umode_t mode)
+				     umode_t mode, bool named)
 {
 	struct cache *c = dir->i_sb->s_fs_info;
 	struct inode *inode = new_inode(dir->i_sb);
@@ -472,16 +467,11 @@ static struct inode *cache_new_inode(struct mnt_idmap *idmap, struct inode *dir,
 		iput(inode);
 		return ERR_PTR(-ENOMEM);
 	}
-	if (c->max_files) {
-		spin_lock(&c->lock);
-		if (c->used_files == c->max_files) {
-			spin_unlock(&c->lock);
-			kfree(obj);
-			iput(inode);
-			return ERR_PTR(-ENOSPC);
-		}
-		c->used_files++;
-		spin_unlock(&c->lock);
+	/* On Linux 6.12 only ->create holds the parent, not ->tmpfile. */
+	if (c->max_files && cache_reserve(c, NULL, 0, named ? dir : NULL)) {
+		kfree(obj);
+		iput(inode);
+		return ERR_PTR(-ENOSPC);
 	}
 	INIT_LIST_HEAD(&obj->idle);
 	INIT_LIST_HEAD(&obj->attrs);
@@ -503,7 +493,7 @@ static struct inode *cache_new_inode(struct mnt_idmap *idmap, struct inode *dir,
 static int cache_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 			 struct file *file, umode_t mode)
 {
-	struct inode *inode = cache_new_inode(idmap, dir, mode);
+	struct inode *inode = cache_new_inode(idmap, dir, mode, false);
 
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
@@ -608,16 +598,19 @@ static int cache_unlink(struct inode *dir, struct dentry *d)
 	return simple_unlink(dir, d);
 }
 
+enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT };
+
 /*
  * Select from a mount-wide list, pin the dentry, then drop c->lock before
  * taking any inode lock. VFS operations acquire those locks in the opposite
  * order. Recheck membership, parent and references after trylock, since
  * rename, replacement or open could have won the race.
  *
- * Create and rmdir already hold one directory lock. In that case never
- * acquire another directory lock, even for an abandoned temporary file.
+ * Reuse a caller-held parent lock. Only quota scans can cross to another
+ * directory while holding one, and they must never wait on its inode lock.
  */
-static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held)
+static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held,
+			      enum reclaim_reason reason)
 {
 	struct list_head *head = staged ? &c->staging : &c->lru;
 	struct dentry *d, *parent;
@@ -632,7 +625,8 @@ static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held)
 		return false;
 	}
 	list_move_tail(&obj->idle, head);
-	if (staged && pid_has_task(obj->creator, PIDTYPE_TGID)) {
+	if ((staged && pid_has_task(obj->creator, PIDTYPE_TGID)) ||
+	    (reason == PAGE_LIMIT && !obj->pages)) {
 		spin_unlock(&c->lock);
 		return false;
 	}
@@ -641,7 +635,7 @@ static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held)
 
 	parent = dget_parent(d);
 	dir = d_inode(parent);
-	if (held ? dir != held : !inode_trylock(dir))
+	if (dir != held && (reason == REAP_STAGE || !inode_trylock(dir)))
 		goto out;
 
 	spin_lock(&c->lock);
@@ -655,6 +649,10 @@ static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held)
 		if (!staged) {
 			c->stats.evictions++;
 			c->stats.evicted_bytes += obj->size;
+			if (reason != VM_SCAN)
+				c->stats.quota_evictions++;
+		} else {
+			c->stats.reaped++;
 		}
 		removed = true;
 	}
@@ -662,7 +660,7 @@ static bool cache_reclaim_one(struct cache *c, bool staged, struct inode *held)
 	spin_unlock(&c->lock);
 	if (removed)
 		simple_unlink(dir, d);
-	if (!held)
+	if (dir != held)
 		inode_unlock(dir);
 out:
 	dput(d);
@@ -670,11 +668,80 @@ out:
 	return removed;
 }
 
+/* Called with c->lock. Check and charge in one critical section. */
+static bool cache_try_reserve(struct cache *c, struct object *obj, u64 pages)
+{
+	if (!obj) {
+		if (c->used_files >= c->max_files)
+			return false;
+		c->used_files++;
+	} else {
+		if (pages > c->max_pages - c->used_pages + obj->pages)
+			return false;
+		c->used_pages = c->used_pages - obj->pages + pages;
+		obj->pages = pages;
+	}
+	return true;
+}
+
+static int cache_reserve(struct cache *c, struct object *obj, u64 pages,
+			 struct inode *held)
+{
+	enum reclaim_reason reason = obj ? PAGE_LIMIT : FILE_LIMIT;
+	unsigned long stages, files;
+	int ret = 0;
+
+	spin_lock(&c->lock);
+	if (cache_try_reserve(c, obj, pages)) {
+		spin_unlock(&c->lock);
+		return 0;
+	}
+	if (obj && pages > c->max_pages) {
+		c->stats.quota_failures++;
+		spin_unlock(&c->lock);
+		return -ENOSPC;
+	}
+	spin_unlock(&c->lock);
+
+	/*
+	 * One pass over the initial candidates, even with concurrent refills.
+	 * Only the slow path serializes. Never hold the spinlock over dput:
+	 * only final inode eviction actually returns a victim's reservation.
+	 */
+	mutex_lock(&c->reclaim_lock);
+	spin_lock(&c->lock);
+	stages = c->staged;
+	files = c->count;
+	while (!cache_try_reserve(c, obj, pages)) {
+		bool staged = stages != 0;
+
+		if (staged) {
+			stages--;
+		} else {
+			/* Avoid flushing useful data for an impossible request. */
+			if (!files || (obj && pages > c->max_pages - c->used_pages +
+						       obj->pages + c->idle_pages)) {
+				c->stats.quota_failures++;
+				ret = -ENOSPC;
+				break;
+			}
+			files--;
+		}
+		spin_unlock(&c->lock);
+		cache_reclaim_one(c, staged, held, reason);
+		cond_resched();
+		spin_lock(&c->lock);
+	}
+	spin_unlock(&c->lock);
+	mutex_unlock(&c->reclaim_lock);
+	return ret;
+}
+
 static void cache_reap(struct cache *c, struct inode *dir, unsigned long limit)
 {
 	limit = min(limit, READ_ONCE(c->staged));
 	while (limit--) {
-		cache_reclaim_one(c, true, dir);
+		cache_reclaim_one(c, true, dir, REAP_STAGE);
 		cond_resched();
 	}
 }
@@ -689,7 +756,7 @@ static int cache_create(struct mnt_idmap *idmap, struct inode *dir,
 	if (!cache_temporary(c, d->d_name.name, d->d_name.len))
 		return -EACCES;
 	cache_reap(c, dir, 8);
-	inode = cache_new_inode(idmap, dir, mode);
+	inode = cache_new_inode(idmap, dir, mode, true);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 	obj = inode->i_private;
@@ -906,7 +973,7 @@ static unsigned long cache_scan(struct shrinker *s, struct shrink_control *sc)
 	stages = min(sc->nr_to_scan - files, c->staged);
 	spin_unlock(&c->lock);
 	for (i = 0; i < files + stages; i++) {
-		if (cache_reclaim_one(c, i >= files, NULL))
+		if (cache_reclaim_one(c, i >= files, NULL, VM_SCAN))
 			freed++;
 		cond_resched();
 	}
@@ -964,7 +1031,8 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 		   st.files, st.files - idle, idle, st.bytes, st.bytes - st.idle_bytes,
 		   st.idle_bytes, st.hits, st.misses, st.scans, st.evictions,
 		   st.evicted_bytes);
-	seq_printf(seq, " dirs=%llu", dirs);
+	seq_printf(seq, " dirs=%llu quota_evictions=%llu quota_failures=%llu reaped=%llu",
+		   dirs, st.quota_evictions, st.quota_failures, st.reaped);
 	return 0;
 }
 
@@ -1065,6 +1133,7 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	/* cache_link rejects additional hard links to regular files. */
 	sb->s_max_links = UINT_MAX;
 	spin_lock_init(&c->lock);
+	mutex_init(&c->reclaim_lock);
 	INIT_LIST_HEAD(&c->lru);
 	INIT_LIST_HEAD(&c->staging);
 	if (c->suffix[0])

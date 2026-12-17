@@ -36,6 +36,7 @@ fill("b/new", 2)
 assert sorted(os.listdir("a")) == ["0", "3"]
 assert os.statvfs(".").f_bfree == 0
 assert stats()["evictions"] == start["evictions"] + 2
+assert stats()["quota_evictions"] == start["quota_evictions"] + 2
 assert stats()["scans"] == start["scans"]
 reset()
 print("PASS quota reclaim follows last close across directories without VM scans")
@@ -61,6 +62,7 @@ expect(errno.ENOSPC, publish, fd, "bad")
 expect(errno.ENOSPC, os.close, fd)
 assert view[:] == b"x" * (2 * page) and os.path.exists("b/held")
 view.close()
+assert stats()["quota_failures"] == start["quota_failures"] + 3
 reset()
 print("PASS oversized and pinned requests preserve idle data, mmap and sticky errors")
 
@@ -97,7 +99,9 @@ if len(sys.argv) > 2:
         stage("b/dead.tmp", 3 * page)
         os._exit(0)
     assert os.waitpid(pid, 0)[1] == 0
+    before = stats()["reaped"]
     fill("other", 3)
+    assert stats()["reaped"] == before + 1
     assert not os.path.exists("b/dead.tmp")
     os.rename("a/live.tmp", "a/live")
     assert os.stat("a/live").st_size == page

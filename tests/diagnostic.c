@@ -303,6 +303,44 @@ static void named_publication(void)
 	puts("PASS nested rename, metadata, replacement, pinned readers and reclaim");
 }
 
+static void quota_reclaim(void)
+{
+	int fd, pinned;
+	char buf;
+
+	CHECK(!mount("none", "/cache", "evictfs", MS_NOSUID | MS_NODEV,
+		     "size=16K,max_files=2,staging_suffix=.tmp"));
+	CHECK(!mkdir("/cache/a", 0700));
+	CHECK(!mkdir("/cache/b", 0700));
+	pinned = publish("/cache/held", 42);
+	close(publish("/cache/a/idle", 1));
+	/* ->create already holds a directory lock, first same then sibling. */
+	for (int i = 0; i < 2; i++) {
+		const char *path = i ? "/cache/b/n.tmp" : "/cache/a/n.tmp";
+
+		fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+		CHECK(fd >= 0 && write(fd, "x", 1) == 1);
+		CHECK(access("/cache/a/idle", F_OK) == -1 && errno == ENOENT);
+		CHECK(!close(fd) && !rename(path, "/cache/a/idle"));
+	}
+	/* ->tmpfile has no parent lock. */
+	fd = open("/cache", O_TMPFILE | O_RDWR, 0600);
+	CHECK(fd >= 0 && !close(fd));
+	CHECK(!close(pinned));
+	/* Page charge under the builder's inode lock. */
+	fd = open("/cache", O_TMPFILE | O_RDWR, 0600);
+	CHECK(fd >= 0 && !ftruncate(fd, 16384));
+	CHECK(access("/cache/held", F_OK) == -1 && errno == ENOENT);
+	CHECK(!linkat(fd, "", AT_FDCWD, "/cache/b/full", AT_EMPTY_PATH));
+	CHECK(!close(fd));
+	fd = open("/cache", O_TMPFILE | O_RDWR, 0600);
+	CHECK(fd >= 0 && write(fd, "y", 1) == 1);
+	CHECK(pread(fd, &buf, 1, 0) == 1 && buf == 'y');
+	CHECK(access("/cache/b/full", F_OK) == -1 && errno == ENOENT);
+	CHECK(!close(fd) && !umount("/cache"));
+	puts("PASS quota eviction during named and unnamed create, truncate and write");
+}
+
 static void exercise(void)
 {
 	pid_t pid;
@@ -364,6 +402,7 @@ int main(void)
 		CHECK(fd >= 0);
 		CHECK(!syscall(SYS_finit_module, fd, "", 0));
 		close(fd);
+		quota_reclaim();
 		exercise();
 		CHECK(!syscall(SYS_delete_module, "evictfs", O_NONBLOCK));
 	}
