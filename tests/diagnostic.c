@@ -12,6 +12,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -262,6 +263,102 @@ static void allocation_failures(void)
 	puts("PASS ENOMEM, short append, sticky sync/close, rejected publish and fresh rebuild");
 }
 
+static int inject_linkat(int fd, const char *path)
+{
+	int arm = open("/proc/self/make-it-fail", O_WRONLY);
+	int disarm = open("/proc/self/make-it-fail", O_WRONLY);
+	int rc, saved;
+
+	CHECK(arm >= 0 && disarm >= 0);
+	CHECK(write(arm, "1", 1) == 1);
+	rc = linkat(fd, "", AT_FDCWD, path, AT_EMPTY_PATH);
+	saved = errno;
+	CHECK(write(disarm, "0", 1) == 1);
+	close(arm);
+	close(disarm);
+	errno = saved;
+	return rc;
+}
+
+static void drain(int pipefd, char c, size_t len)
+{
+	static char buf[65536];
+
+	CHECK(len <= sizeof(buf) && read(pipefd, buf, len) == (ssize_t)len);
+	for (size_t i = 0; i < len; i++)
+		CHECK(buf[i] == c);
+}
+
+/*
+ * Publication replaces folios that pipes still reference with copies.
+ * Exercises large and base folios, the reference fix-up for large folios,
+ * read-only mappings and the allocation failure path under the debug kernel.
+ */
+static void snapshot_publication(void)
+{
+	static char data[65536], copy[65536];
+	char ro_path[64];
+	int fd, ro, pipefd[2];
+	struct iovec iov;
+	char *p, *view;
+	loff_t off = 0;
+
+	memset(data, 'S', sizeof(data));
+	CHECK(!pipe(pipefd) && fcntl(pipefd[1], F_SETPIPE_SZ, 2 * sizeof(data)) > 0);
+
+	/* write() builds large folios. */
+	fd = open("/cache", O_TMPFILE | O_RDWR, 0600);
+	CHECK(fd >= 0 && write(fd, data, sizeof(data)) == sizeof(data));
+	CHECK(splice(fd, &off, pipefd[1], NULL, sizeof(data), 0) == sizeof(data));
+	setting(FAIL_ALLOC "task-filter", "Y");
+	setting(FAIL_ALLOC "min-order", "0");
+	setting(FAIL_ALLOC "times", "1");
+	setting(FAIL_ALLOC "probability", "100");
+	CHECK(inject_linkat(fd, "/cache/spliced") == -1 && errno == ENOMEM);
+	setting(FAIL_ALLOC "probability", "0");
+	/* A failed publication leaves a writable builder. */
+	p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(p != MAP_FAILED && p[0] == 'S' && !munmap(p, 4096));
+	CHECK(!linkat(fd, "", AT_FDCWD, "/cache/spliced", AT_EMPTY_PATH));
+	CHECK(!close(fd));
+
+	/* A mapped builder makes base folios. */
+	fd = open("/cache", O_TMPFILE | O_RDWR, 0600);
+	CHECK(fd >= 0 && !ftruncate(fd, 16384));
+	snprintf(ro_path, sizeof(ro_path), "/proc/self/fd/%d", fd);
+	ro = open(ro_path, O_RDONLY);
+	CHECK(ro >= 0);
+	view = mmap(NULL, 16384, PROT_READ, MAP_SHARED, ro, 0);
+	CHECK(view != MAP_FAILED && !close(ro));
+	p = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(p != MAP_FAILED);
+	memset(p, 'M', 16384);
+	CHECK(view[8192] == 'M');
+	iov.iov_base = p;
+	iov.iov_len = 16384;
+	CHECK(vmsplice(pipefd[1], &iov, 1, 0) == 16384);
+	CHECK(!munmap(p, 16384));
+	CHECK(!linkat(fd, "", AT_FDCWD, "/cache/vmspliced", AT_EMPTY_PATH));
+	CHECK(view[0] == 'M' && view[16383] == 'M');
+	CHECK(!close(fd));
+
+	fd = open("/cache/spliced", O_RDONLY);
+	CHECK(fd >= 0 && pread(fd, copy, sizeof(copy), 0) == sizeof(copy));
+	CHECK(!memcmp(data, copy, sizeof(copy)) && !close(fd));
+	drain(pipefd[0], 'S', sizeof(data));
+	drain(pipefd[0], 'M', 16384);
+	CHECK(!close(pipefd[0]) && !close(pipefd[1]));
+	fd = open("/cache/vmspliced", O_RDONLY);
+	CHECK(fd >= 0 && pread(fd, copy, 16384, 0) == 16384 && !close(fd));
+	for (int i = 0; i < 16384; i++)
+		CHECK(copy[i] == 'M');
+	CHECK(!munmap(view, 16384));
+	reclaim();
+	CHECK(access("/cache/spliced", F_OK) == -1 && errno == ENOENT);
+	CHECK(access("/cache/vmspliced", F_OK) == -1 && errno == ENOENT);
+	puts("PASS publication snapshots folios held by pipes, allocation failure keeps the builder");
+}
+
 static void named_publication(void)
 {
 	const char *stage = "/cache/in/build.tmp";
@@ -350,6 +447,7 @@ static void exercise(void)
 	CHECK(!mount("none", "/cache", "evictfs", MS_NOSUID | MS_NODEV, "size=1M,max_files=128,max_dirs=3,staging_suffix=.tmp"));
 	named_publication();
 	allocation_failures();
+	snapshot_publication();
 	close(publish("/cache/test", 42));
 	fd = open("/cache/test", O_RDONLY);
 	CHECK(fd >= 0);

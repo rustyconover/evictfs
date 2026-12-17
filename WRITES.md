@@ -146,24 +146,25 @@ shared writable mappings before calling `linkat()`. A live writable mapping
 can cause `EBUSY` on a healthy builder. Unmap it and retry publication.
 Published files reject further writes with `EPERM`.
 
-Publication also fails with `EBUSY` while any builder page is pinned for
-I/O. A pin taken through a writable mapping outlives `munmap()`. For
-example, an `O_DIRECT` read or asynchronous I/O into the mapping can still
-complete after the mapping is gone. Without this check, that late write
-would change a published object. Wait for all I/O into the builder's pages
-to complete, then retry. Linux already refuses long-term writable pins on
-builder mappings, such as io_uring fixed buffers and RDMA registrations, with
-`EFAULT`. A page shared by more than about a thousand references can also
-report a pin, which is rare for a private builder.
+Publication is a snapshot. I/O into the builder's pages can outlive
+`munmap()`: an `O_DIRECT` read or asynchronous I/O into a mapping keeps a
+pin or a plain page reference until the device or server completes. Block
+direct I/O, io_uring and RDMA use pins. NFS and Ceph direct I/O in Linux
+6.12 use plain references. At publication, evictfs replaces every builder
+folio that has references it cannot account for with a private copy. A late
+write then lands in the old page, which is no longer part of the file. A
+write still in flight when `linkat()` or `rename()` runs may or may not
+appear in the published object, but nothing changes the object after
+publication. Wait for all I/O into the builder to finish before publishing
+if the payload must include it.
 
-The check sees pins (`FOLL_PIN`), which block-device direct I/O, io_uring
-and RDMA use. It does not see plain page references. In Linux 6.12, NFS
-and Ceph direct I/O hold plain references. A direct read from NFS or Ceph
-into a builder's mapping can therefore still land after publication if the
-builder unmaps and publishes while that read is in flight. Refusing any
-extra reference would also refuse `sendfile()` and `splice()` of a builder
-that is still being transmitted, which NGINX does. Wait for direct reads
-into the builder to finish before publishing.
+Pipes from `splice()`, `vmsplice()` and `sendfile()`, concurrent readers
+and per-CPU LRU batches also hold references. Their folios are copied too.
+Publication never fails because of them, and a pipe keeps the bytes it
+already referenced. Each copy briefly needs an extra page. If that
+allocation fails, publication fails with `ENOMEM` and the builder stays
+writable. Linux already refuses long-term writable pins on builder mappings,
+such as io_uring fixed buffers and RDMA registrations, with `EFAULT`.
 
 ## Writing through a shared mapping
 

@@ -339,11 +339,15 @@ a truncated object.
 
 `make edges` covers references that do not hold a file open:
 
-- **Writable pins across publication.** An `O_DIRECT` read pins builder
-  pages until the device completes, even after `munmap()`. Publication
-  checks every builder folio and returns `EBUSY` while one is pinned. The
-  test holds a read in flight for two seconds with dm-delay over a RAM disk.
-  Before this check, the late write changed a published object.
+- **Writes in flight across publication.** An `O_DIRECT` read keeps builder
+  pages until the device or server completes, even after `munmap()`. Block
+  devices pin the pages. NFS and Ceph hold plain references. Publication
+  replaces every folio with unaccounted references by a copy, so the late
+  write lands outside the published object. The test holds reads in flight
+  for two seconds with dm-delay, once on a RAM disk and once under an ext4
+  file exported over loopback NFS. Before copy-on-publish, the late write
+  changed a published object. A pin check alone returned `EBUSY` for the
+  block case and missed the NFS case.
 - **Long-term pins.** Linux refuses io_uring fixed buffers on builder
   mappings and on read-only published mappings with `EFAULT`. Private
   writable mappings pin anonymous copies and leave the object unchanged.

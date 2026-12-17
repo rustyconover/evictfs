@@ -528,35 +528,84 @@ static bool cache_temporary(struct cache *c, const char *name, size_t len)
 }
 
 /*
- * Look for a GUP pin on any builder folio. A pin taken through a writable
- * VMA survives munmap. An O_DIRECT read or other device write can then
- * store into the folio after publication. Small folios report a pin once
- * their refcount reaches GUP_PIN_COUNTING_BIAS, so heavy sharing can give
- * a false positive. The caller then sees EBUSY and can retry.
+ * A folio holds references we cannot account for. Every reference beyond the
+ * page cache, page tables and our own lookup might belong to a device or an
+ * O_DIRECT read that will store into the folio later. GUP pins (block
+ * O_DIRECT, io_uring, RDMA) and plain GUP references (NFS and Ceph direct
+ * I/O) both survive munmap. Readers, pipes and per-CPU LRU batches also hold
+ * references. Copying for them is harmless, so no attempt is made to tell
+ * them apart.
  */
-static bool cache_dma_pinned(struct address_space *mapping)
+static bool cache_folio_shared(struct folio *folio)
 {
-	XA_STATE(xas, &mapping->i_pages, 0);
-	struct folio *folio;
-	bool pinned = false;
+	return folio_maybe_dma_pinned(folio) ||
+	       folio_ref_count(folio) != folio_expected_ref_count(folio) + 1;
+}
 
-	rcu_read_lock();
-	xas_for_each(&xas, folio, ULONG_MAX) {
-		if (xas_retry(&xas, folio) || xa_is_value(folio))
-			continue;
-		if (folio_maybe_dma_pinned(folio)) {
-			pinned = true;
-			break;
-		}
-		if (need_resched()) {
-			xas_pause(&xas);
-			rcu_read_unlock();
-			cond_resched();
-			rcu_read_lock();
-		}
+/*
+ * Give the mapping a private copy of a folio that others may still write.
+ * The old folio leaves the page cache, so a late write lands only there.
+ * Called with the folio locked and its mapping verified.
+ */
+static int cache_replace_folio(struct address_space *mapping, struct folio *old)
+{
+	long nr = folio_nr_pages(old);
+	struct folio *new;
+
+	new = folio_alloc(mapping_gfp_mask(mapping) & ~__GFP_NORETRY,
+			  folio_order(old));
+	if (!new)
+		return -ENOMEM;
+	/* Read-only PTEs would keep reaching the old folio. */
+	if (folio_mapped(old))
+		unmap_mapping_range(mapping, folio_pos(old), folio_size(old), 0);
+	folio_copy(new, old);
+	folio_mark_uptodate(new);
+	__folio_set_locked(new);
+	folio_cancel_dirty(old);
+	/* This moves one page cache reference; the page cache holds nr. */
+	replace_page_cache_folio(old, new);
+	if (nr > 1) {
+		folio_ref_add(new, nr - 1);
+		folio_put_refs(old, nr - 1);
 	}
-	rcu_read_unlock();
-	return pinned;
+	folio_mark_dirty(new);
+	folio_add_lru(new);
+	folio_unlock(new);
+	folio_put(new);
+	return 0;
+}
+
+/*
+ * Make publication a snapshot. Writable VMAs are already denied and the
+ * caller holds the inode lock, so no new writer can reach a folio. Writers
+ * that took a reference earlier keep the old folio, which nothing else can
+ * find. A write still in flight may or may not appear in the snapshot, but
+ * it can never change the object after publication.
+ */
+static int cache_snapshot(struct address_space *mapping)
+{
+	struct folio_batch fbatch;
+	pgoff_t index = 0;
+	unsigned int i;
+	int ret = 0;
+
+	folio_batch_init(&fbatch);
+	while (!ret && filemap_get_folios(mapping, &index, ULONG_MAX, &fbatch)) {
+		for (i = 0; i < folio_batch_count(&fbatch) && !ret; i++) {
+			struct folio *folio = fbatch.folios[i];
+
+			if (!cache_folio_shared(folio))
+				continue;
+			folio_lock(folio);
+			if (folio->mapping == mapping)
+				ret = cache_replace_folio(mapping, folio);
+			folio_unlock(folio);
+		}
+		folio_batch_release(&fbatch);
+		cond_resched();
+	}
+	return ret;
 }
 
 static int cache_seal(struct inode *inode)
@@ -577,16 +626,14 @@ static int cache_seal(struct inode *inode)
 	if (err || ret)
 		return err ?: ret;
 	/*
-	 * New writable pins need a writable shared VMA, which is now denied.
-	 * GUP holds the mmap lock while pinning and munmap waits for it, so
-	 * every pin from an earlier VMA is already counted.
+	 * New writable GUP references need a writable shared VMA, which is now
+	 * denied. GUP holds the mmap lock while it takes them and munmap waits
+	 * for it, so every reference from an earlier VMA is already counted.
 	 */
-	if (cache_dma_pinned(inode->i_mapping)) {
+	ret = cache_snapshot(inode->i_mapping);
+	if (ret)
 		mapping_allow_writable(inode->i_mapping);
-		return -EBUSY;
-	}
-
-	return 0;
+	return ret;
 }
 
 /* Caller holds c->lock and the parent inode lock. */
