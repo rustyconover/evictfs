@@ -622,7 +622,13 @@ static int cache_link(struct dentry *src, struct inode *dir, struct dentry *dst)
 	cache_publish(c, inode, dst);
 	spin_unlock(&c->lock);
 	simple_link(src, dir, dst);
-	d_rehash(dst);
+	/*
+	 * vfs_link can pass a hashed negative dentry. rmdir or unlink can
+	 * leave one after d_delete, until its final dput. Hashing it again
+	 * would corrupt the dcache hash chain.
+	 */
+	if (d_unhashed(dst))
+		d_rehash(dst);
 	return 0;
 }
 
@@ -1253,7 +1259,56 @@ static int cache_options(struct cache *c, char *options)
 	return 0;
 }
 
+static int cache_show_options(struct seq_file *seq, struct dentry *root)
+{
+	struct cache *c = root->d_sb->s_fs_info;
+
+	if (c->max_pages)
+		seq_printf(seq, ",size=%lluk", c->max_pages << (PAGE_SHIFT - 10));
+	if (c->max_files)
+		seq_printf(seq, ",max_files=%llu", c->max_files);
+	if (c->max_dirs)
+		seq_printf(seq, ",max_dirs=%llu", c->max_dirs);
+	if (c->suffix[0])
+		seq_show_option(seq, "staging_suffix", c->suffix);
+	return 0;
+}
+
+/*
+ * Limits and the staging suffix are fixed for the life of the mount.
+ * Without this hook, the legacy mount API silently ignores new values.
+ * The legacy adapter prepends the show_options string, so one option can
+ * appear twice. Check each option on its own against the current value.
+ */
+static int cache_remount(struct super_block *sb, int *flags, char *data)
+{
+	struct cache *c = sb->s_fs_info;
+	struct cache *want;
+	char *option;
+	int ret = 0;
+
+	sync_filesystem(sb);
+	if (!data)
+		return 0;
+	want = kmalloc(sizeof(*want), GFP_KERNEL);
+	if (!want)
+		return -ENOMEM;
+	while (!ret && (option = strsep(&data, ","))) {
+		memset(want, 0, sizeof(*want));
+		if (cache_options(want, option) ||
+		    (want->max_pages && want->max_pages != c->max_pages) ||
+		    (want->max_files && want->max_files != c->max_files) ||
+		    (want->max_dirs && want->max_dirs != c->max_dirs) ||
+		    (want->suffix[0] && strcmp(want->suffix, c->suffix)))
+			ret = -EINVAL;
+	}
+	kfree(want);
+	return ret;
+}
+
 static const struct super_operations cache_ops = {
+	.show_options = cache_show_options,
+	.remount_fs = cache_remount,
 	.show_stats = cache_show_stats,
 	.statfs = cache_statfs,
 	.drop_inode = generic_delete_inode,
@@ -1277,6 +1332,8 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	sb->s_blocksize_bits = PAGE_SHIFT;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
+	/* Never keep negative dentries. cache_lookup never creates them. */
+	sb->s_d_op = &simple_dentry_operations;
 	/* cache_link rejects additional hard links to regular files. */
 	sb->s_max_links = UINT_MAX;
 	spin_lock_init(&c->lock);

@@ -107,6 +107,35 @@ else
         python3 -u tests/cgroup.py "$aux" "$PWD/tests/charge"
         umount "$aux"
     fi
+    # Name reuse after rmdir, unlink and eviction, as root and unprivileged.
+    ndir=$(mktemp -d)
+    cp tests/names.py tests/common.py "$ndir"
+    chmod 755 "$ndir"
+    chmod 644 "$ndir"/*.py
+    for extra in "" ",staging_suffix=.tmp"; do
+        mount -t evictfs -o "nodev,nosuid,noexec$extra" none "$aux"
+        chmod 755 "$aux"
+        mkdir "$aux/root" "$aux/user"
+        chmod 1777 "$aux/user"
+        python3 -u "$ndir/names.py" "$aux/root" ${extra:+staging}
+        setpriv --reuid=65534 --regid=65534 --clear-groups \
+            python3 -u "$ndir/names.py" "$aux/user" ${extra:+staging}
+        umount "$aux"
+    done
+    rm -r "$ndir"
+    # Options are visible and fixed for the life of the mount.
+    mount -t evictfs -o nodev,nosuid,noexec,size=8M,max_files=16,max_dirs=4,staging_suffix=.tmp none "$aux"
+    grep -q " $aux evictfs .*,size=8192k,max_files=16,max_dirs=4,staging_suffix=.tmp" /proc/mounts
+    for opt in size=16M max_files=32 max_dirs=8 staging_suffix=.part; do
+        if mount -o "remount,$opt" "$aux" 2>/dev/null; then
+            echo "remount accepted a changed option: $opt" >&2
+            exit 1
+        fi
+    done
+    mount -o remount,size=8M,max_files=16 "$aux"
+    grep -q ",size=8192k,max_files=16," /proc/mounts
+    umount "$aux"
+    echo "PASS mount options shown in /proc/mounts and fixed across remount"
     mount_cache "$aux"
     python3 -u tests/detach.py "$aux"
 fi
