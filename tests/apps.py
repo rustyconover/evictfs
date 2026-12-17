@@ -17,6 +17,12 @@ os.chdir(mount)
 payload = b"1,hello\n" * 131072
 
 
+def body(path):
+    if path.startswith("/roll/"):
+        return bytes([int(path.split("/")[-1])]) * len(payload)
+    return payload
+
+
 class Origin(BaseHTTPRequestHandler):
     def do_HEAD(self):
         start, end = 0, len(payload) - 1
@@ -37,7 +43,7 @@ class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
         start, end = self.do_HEAD()
         self.server.requests.append((start, end))
-        self.wfile.write(payload[start:end + 1])
+        self.wfile.write(body(self.path)[start:end + 1])
 
     def log_message(self, *args):
         pass
@@ -132,15 +138,19 @@ def nginx(server, levels):
                     break
                 except ConnectionRefusedError:
                     time.sleep(0.02)
+
+            def fetch(path, expected):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("GET", path)
+                response = conn.getresponse()
+                assert response.status == 200 and response.read() == body(path)
+                assert response.getheader("X-Cache") == expected, response.getheaders()
+                conn.close()
+
             for i, expected in enumerate(("MISS", "HIT", "MISS", "HIT")):
                 if i == 2:
                     evict()
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                conn.request("GET", "/item")
-                response = conn.getresponse()
-                assert response.status == 200 and response.read() == payload
-                assert response.getheader("X-Cache") == expected, response.getheaders()
-                conn.close()
+                fetch("/item", expected)
                 files = [p for p in Path(".").rglob("*") if p.is_file()]
                 assert len(files) == 1, files
                 cached = files[0]
@@ -152,6 +162,19 @@ def nginx(server, levels):
             assert len(server.requests) == 2, server.requests
             assert stats()["evictions"] == previous_evictions + 1
             print(f"PASS NGINX {levels or 'flat'} MISS, HIT, eviction, MISS, HIT with two origin GETs")
+
+            # Each response plus NGINX metadata uses just over 1 MiB. Drive
+            # the 4 MiB mount through repeated turnovers without drop_caches.
+            before = stats()
+            for key in [*range(32), 0]:
+                fetch(f"/roll/{key}", "MISS")
+                fetch(f"/roll/{key}", "HIT")
+            after = stats()
+            assert len(server.requests) == 35
+            assert after["quota_failures"] == before["quota_failures"]
+            assert after["quota_evictions"] >= before["quota_evictions"] + 31
+            assert after["files"] == 3, after
+            print(f"PASS NGINX {levels or 'flat'} 33 cache fills and hits on a full mount")
         finally:
             proc.terminate()
             proc.wait(timeout=10)

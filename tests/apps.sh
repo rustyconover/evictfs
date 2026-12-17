@@ -26,10 +26,10 @@ cleanup() {
 }
 trap cleanup EXIT
 run_app() {
-    sudo mount -t evictfs -o "nodev,nosuid,noexec,staging_suffix=$1,size=128M,max_files=128" none "$dir"
+    sudo mount -t evictfs -o "nodev,nosuid,noexec,staging_suffix=$1,size=${3:-128M},max_files=128" none "$dir"
     sudo chown "$(id -u):$(id -g)" "$dir"
     python3 tests/apps.py "$2" "$dir"
     sudo umount "$dir"
 }
 run_app .httpfs_local_cache "$work/duckdb"
-run_app '.??????????' "$nginx"
+run_app '.??????????' "$nginx" 4M
