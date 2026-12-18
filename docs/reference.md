@@ -90,13 +90,21 @@ reclaim then cannot evict evictfs files, and a cgroup that fills with them
 reaches its OOM killer. Quota-driven eviction at the mount's `size` or `max_files`
 limits still uses the mount-wide LRU, regardless of cgroup.
 
-The shrinker measures reclaim in pages. The count uses
-the mean idle size per mount, so sparse objects overstate it. Freed pages
-are reported as reclaim progress.
+The shrinker estimates the pages available to each cgroup and NUMA node
+from its candidate count and the mount-wide mean number of resident pages
+per idle file. It samples the page cache again on each last close, because
+a read can populate a sparse hole. A file with a 5 GiB logical length
+and one populated page contributes only one page to the resident total.
+
+The estimate has a floor of one page per candidate so that empty files and
+abandoned stages still get scanned. Live stages can inflate the count.
+Cgroups with very different file sizes can also get uneven scan budgets.
+The scan measures each removed mapping in base pages. External references
+can delay the return of that memory to the allocator.
 
 Under global pressure, direct reclaim frees until a zone of the node is back
 above its high watermark, so allocating tasks stall briefly. kswapd frees
-up to a 32nd of the idle data per pass. Every reclaim pass scans the file
+up to a 32nd of the idle resident data per pass. Every reclaim pass scans the file
 LRU before shrinkers, and when the rest of memory is anonymous or
 unevictable, that LRU is mostly program text. Stopping kswapd at the
 watermark woke it again within milliseconds, and each wake evicted more
@@ -107,7 +115,7 @@ evictfs also registers an OOM notifier. The allocator's retry check counts
 only free and LRU pages, and with MGLRU a direct reclaimer can stop after
 taking 32 LRU pages from an unrelated cgroup, never reaching the shrinker.
 Before the OOM killer picks a victim, evictfs evicts idle files until the
-node is above its high watermark again, up to a 32nd of the idle data, and
+node is above its high watermark again, up to a 32nd of the idle resident data, and
 the allocation retries. Memory-cgroup OOM does not use this path.
 
 Linux 6.12 does not credit shrinker progress to memory-cgroup reclaim.
@@ -126,8 +134,20 @@ Each evictfs mount reports a separate snapshot.
 - `files` and `bytes` cover published files. The `pinned_` and `idle_` fields
   partition those totals by open file lifetime. An O_PATH handle or an ongoing
   lookup may temporarily keep an idle entry off limits to the shrinker.
-- All byte counts use logical lengths. Sparse holes count toward those lengths.
-  These metrics cannot measure physical RAM freed or the cost of metadata.
+- `bytes`, `idle_bytes`, `pinned_bytes` and `evicted_bytes` use logical lengths,
+  including sparse holes.
+- `reserved_pages` tracks the mount's data quota. It includes builders,
+  control files and old versions still in use. It is zero without `size=`.
+- `idle_resident_pages` counts base pages in idle published mappings.
+  It excludes open files, builders, locks and metadata. A name can be
+  temporarily busy even when its pages count as idle.
+- `evicted_pages` sums resident data pages of evicted published objects.
+  This measures pages removed from the cache. A pipe or inode watch may
+  still hold the underlying memory. Multiply page counts by `getconf PAGESIZE`
+  for bytes.
+- `xattr_bytes` is the allocator size of live extended attribute records,
+  including their list entries and allocation rounding. It excludes inodes,
+  dentries, page tables and other filesystem overhead.
 - `hits` counts accepted reader opens of published files. `misses` counts
   ordinary failed LOOKUP_OPEN name lookups. These exclude metadata probes,
   O_PATH handles and creation requests for missing names.
@@ -227,7 +247,7 @@ exercise large objects.
   mapping and is evicted. Memory-cgroup reclaim evicts a single 512 MiB
   idle object to satisfy a 384 MiB allocation without an OOM kill.
 
-Byte counters are logical lengths. On a mount without `size=`, two
+On a mount without `size=`, two
 maximum-length sparse objects bring `bytes` to 2^64-2 and a third would
 wrap it. Set `size=` to bound both memory and the counters.
 

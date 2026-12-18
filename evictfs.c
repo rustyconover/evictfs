@@ -19,9 +19,10 @@
 #include <linux/uio.h>
 #include <linux/xattr.h>
 
-/* All byte counters are logical file lengths, including sparse holes. */
+/* File lengths include holes. Resident counters use base pages. */
 struct cache_stats {
 	u64 files, bytes, idle_bytes, control_files;
+	u64 idle_resident_pages, evicted_pages, xattr_bytes;
 	u64 hits, misses, scans, evictions, evicted_bytes, replacements;
 	u64 quota_evictions, quota_failures, reaped, oom_evictions, second_chances;
 };
@@ -35,7 +36,7 @@ struct cache {
 	struct mutex reclaim_lock; /* serialize competing quota scans */
 	struct list_lru pressure; /* reclaim by allocating cgroup and node */
 	struct list_head lru; /* quota eviction across the whole mount */
-	u64 idle_pages;
+	u64 idle_reserved_pages;
 	struct list_head staging;
 	unsigned long staged;
 	char suffix[NAME_MAX + 1];
@@ -59,10 +60,11 @@ struct object {
 	struct dentry *name; /* pinned by create or simple_link */
 	struct pid *creator; /* named builder only */
 	struct list_head attrs; /* c->lock protects bounded user metadata */
-	unsigned int opens;
+	unsigned int opens, xattr_bytes;
 	bool referenced; /* opened since its last second chance; c->lock */
 	atomic_t build_error; /* first failure, shared by all open descriptions */
 	u64 size, pages;
+	unsigned long resident; /* sampled on each transition to idle */
 	enum { BUILDING, PUBLISHED, EVICTED, CONTROL } state;
 };
 
@@ -77,12 +79,15 @@ static bool cache_writable(const struct object *obj)
 }
 
 /* Caller holds c->lock. Published objects have a fixed length. */
-static void cache_idle(struct cache *c, struct object *obj)
+static void cache_idle(struct cache *c, struct object *obj, struct inode *inode)
 {
+	/* Reading a sparse hole can populate it even after publication. */
+	obj->resident = READ_ONCE(inode->i_mapping->nrpages);
+	c->stats.idle_resident_pages += obj->resident;
 	list_add_tail(&obj->idle, &c->lru);
 	list_lru_add_obj(&c->pressure, &obj->pressure);
 	c->count++;
-	c->idle_pages += obj->pages;
+	c->idle_reserved_pages += obj->pages;
 	c->stats.idle_bytes += obj->size;
 }
 
@@ -91,8 +96,9 @@ static void cache_activate(struct cache *c, struct object *obj)
 	list_del_init(&obj->idle);
 	list_lru_del_obj(&c->pressure, &obj->pressure);
 	c->count--;
-	c->idle_pages -= obj->pages;
+	c->idle_reserved_pages -= obj->pages;
 	c->stats.idle_bytes -= obj->size;
+	c->stats.idle_resident_pages -= obj->resident;
 }
 
 static int cache_open(struct inode *inode, struct file *file)
@@ -134,7 +140,7 @@ static int cache_release(struct inode *inode, struct file *file)
 
 	spin_lock(&c->lock);
 	if (--obj->opens == 0 && obj->state == PUBLISHED)
-		cache_idle(c, obj);
+		cache_idle(c, obj, inode);
 	spin_unlock(&c->lock);
 	return 0;
 }
@@ -372,10 +378,16 @@ static int cache_setxattr(const struct xattr_handler *handler, struct mnt_idmap 
 		memcpy(new->data + len, buf, size);
 	}
 	spin_lock(&c->lock);
-	if (old)
+	c->stats.xattr_bytes -= obj->xattr_bytes;
+	if (old) {
+		obj->xattr_bytes -= ksize(old);
 		list_del(&old->link);
-	if (new)
+	}
+	if (new) {
+		obj->xattr_bytes += ksize(new);
 		list_add(&new->link, &obj->attrs);
+	}
+	c->stats.xattr_bytes += obj->xattr_bytes;
 	spin_unlock(&c->lock);
 	kfree(old);
 	return 0;
@@ -695,7 +707,7 @@ static void cache_publish(struct cache *c, struct inode *inode, struct dentry *d
 	obj->state = PUBLISHED;
 	/* Both link and rename can publish a file with no open readers. */
 	if (!obj->opens)
-		cache_idle(c, obj);
+		cache_idle(c, obj, inode);
 }
 
 static int cache_link(struct dentry *src, struct inode *dir, struct dentry *dst)
@@ -883,6 +895,7 @@ static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
 		if (!staged) {
 			c->stats.evictions++;
 			c->stats.evicted_bytes += obj->size;
+			c->stats.evicted_pages += obj->resident;
 			if (reason == OOM_NOTIFY)
 				c->stats.oom_evictions++;
 			else if (reason != VM_SCAN)
@@ -961,7 +974,7 @@ retry:
 		if (staged) {
 			stages--;
 		} else if (files && (!obj || pages <= c->max_pages - c->used_pages +
-						      obj->pages + c->idle_pages)) {
+						      obj->pages + c->idle_reserved_pages)) {
 			files--;
 		} else {
 			/*
@@ -1304,9 +1317,8 @@ static void cache_init_dir(struct mnt_idmap *idmap, struct inode *dir,
  * memory than requested.
  *
  * list_lru only counts entries per memcg and node, so estimate pages with
- * the mount-wide mean idle size. That uses logical lengths, which overstate
- * sparse objects. It only changes how often reclaim calls us: each scan
- * stops once it has freed the requested number of resident pages.
+ * the mount-wide mean resident pages per idle file. Keep a minimum
+ * weight of one so empty files and abandoned stages still get scanned.
  */
 static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
 {
@@ -1317,8 +1329,8 @@ static unsigned long cache_count(struct shrinker *s, struct shrink_control *sc)
 
 	if (!items)
 		return SHRINK_EMPTY;
-	mean = idle ? READ_ONCE(c->stats.idle_bytes) / idle : 0;
-	mean = max_t(u64, 1, DIV_ROUND_UP_ULL(mean, PAGE_SIZE));
+	mean = idle ? DIV64_U64_ROUND_UP(READ_ONCE(c->stats.idle_resident_pages), idle) : 1;
+	mean = max_t(u64, 1, mean);
 	return items * min_t(u64, mean, ULONG_MAX / items);
 }
 
@@ -1413,7 +1425,7 @@ static bool cache_scan_done(struct cache *c, struct shrink_control *sc)
 	if (!current_is_kswapd() && cache_memcg_limited(sc->memcg))
 		return true;
 	cap = max_t(unsigned long, sc->nr_to_scan,
-		    (READ_ONCE(c->stats.idle_bytes) >> PAGE_SHIFT) / 32);
+		    READ_ONCE(c->stats.idle_resident_pages) / 32);
 	if (reclaimed >= cap)
 		return true;
 	return !current_is_kswapd() && !cache_node_short(sc->nid);
@@ -1489,7 +1501,7 @@ static int cache_oom_notify(struct notifier_block *nb, unsigned long unused, voi
 
 	spin_lock(&c->lock);
 	budget = c->count;
-	cap = max_t(unsigned long, SWAP_CLUSTER_MAX, c->idle_pages / 32);
+	cap = max_t(unsigned long, SWAP_CLUSTER_MAX, c->stats.idle_resident_pages / 32);
 	spin_unlock(&c->lock);
 	for (i = 0; i < budget && done < cap; i++) {
 		if (done >= SWAP_CLUSTER_MAX) {
@@ -1523,10 +1535,11 @@ static void cache_evict_inode(struct inode *inode)
 		c->dirs--;
 		spin_unlock(&c->lock);
 	}
-	if (obj && (c->max_files || c->max_pages || obj->state == CONTROL)) {
+	if (obj && (c->max_files || c->max_pages || obj->xattr_bytes || obj->state == CONTROL)) {
 		spin_lock(&c->lock);
 		if (obj->state == CONTROL)
 			c->stats.control_files--;
+		c->stats.xattr_bytes -= obj->xattr_bytes;
 		c->used_pages -= obj->pages;
 		if (c->max_files)
 			c->used_files--;
@@ -1550,9 +1563,10 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 	struct cache *c = root->d_sb->s_fs_info;
 	struct cache_stats st;
 	unsigned long idle;
-	u64 dirs;
+	u64 dirs, reserved;
 
 	spin_lock(&c->lock);
+	reserved = c->used_pages;
 	st = c->stats;
 	idle = c->count;
 	dirs = c->dirs;
@@ -1568,6 +1582,9 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 		   st.quota_failures, st.reaped, st.oom_evictions, st.second_chances);
 	seq_printf(seq, " replacements=%llu control_files=%llu",
 		   st.replacements, st.control_files);
+	seq_printf(seq, " reserved_pages=%llu idle_resident_pages=%llu"
+		   " evicted_pages=%llu xattr_bytes=%llu", reserved,
+		   st.idle_resident_pages, st.evicted_pages, st.xattr_bytes);
 	return 0;
 }
 

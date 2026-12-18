@@ -22,6 +22,7 @@ refresh = set(keys[::2])
 incoming = ["next-0", "next-1"]
 size = 16384
 blocks = os.statvfs(".").f_blocks
+pages = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
 
 
 def writer(worker):
@@ -106,6 +107,7 @@ def monitor():
         st = stats()
         assert st["bytes"] == size * st["files"]
         assert st["pinned_bytes"] == size * st["pinned_files"]
+        assert st["idle_resident_pages"] == pages * st["idle_files"], st
         assert st["files"] <= len(keys) + len(incoming)
         if blocks:
             assert st["bytes"] <= 256 * 1024 and os.statvfs(".").f_bfree <= blocks
@@ -148,5 +150,7 @@ assert st["files"] == st["bytes"] == 0, st
 assert st["evictions"] > 0 and st["replacements"] > 0, st
 assert st["evictions"] + st["replacements"] == published, (st, published)
 assert st["evicted_bytes"] == st["evictions"] * size
+assert st["evicted_pages"] == st["evictions"] * pages
+assert st["reserved_pages"] == st["idle_resident_pages"] == 0
 assert st["hits"] == hits > 0 and st["misses"] == misses > 0, (st, hits, misses)
 print(f"PASS {seconds}s concurrent publication, open, mmap, readdir and reclaim", st)

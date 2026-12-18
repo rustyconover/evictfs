@@ -89,6 +89,7 @@ try:
                     job.result()
             st = stats()
             assert st["bytes"] == st["files"] * mib
+            assert st["idle_resident_pages"] * mmap.PAGESIZE == st["idle_bytes"], st
             assert not st["quota_evictions"] and not st["quota_failures"], st
             time.sleep(0.2)
         results = [j.result() for j in jobs]
@@ -113,6 +114,7 @@ for _ in range(50):
 fs = os.statvfs(".")
 assert fs.f_bfree == fs.f_blocks and fs.f_ffree == fs.f_files, fs
 assert stats()["evictions"] == total
+assert stats()["evicted_pages"] * mmap.PAGESIZE == total * mib
 for i in range(workers):
     os.rmdir(str(i))
 print(f"PASS {seconds}s three cgroups, fills and sibling hits {results}, "

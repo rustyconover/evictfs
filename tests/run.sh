@@ -110,6 +110,13 @@ else
     if [[ $mode == pressure ]]; then export PRESSURE=1; fi
     python3 -u tests/cache.py "$dir"
     python3 -u tests/writes.py "$dir"
+    for limit in unlimited limited; do
+        options=staging=rename
+        if [[ $limit == limited ]]; then options+=,size=64M; fi
+        mount -t evictfs -o "nodev,nosuid,noexec,$options" none "$aux"
+        python3 -u tests/accounting.py "$aux" "$limit"
+        umount "$aux"
+    done
     for opt in size=0 size=1 size=18446744073709551615G max_files=0 max_dirs=0 max_dirs=1,max_dirs=2 size=4M,size=8M staging_suffix= staging_suffix=/tmp staging_suffix=.a,staging_suffix=.b \
         lockfiles staging=bad staging=rename,staging=bad \
         staging_suffix=.tmp,staging=rename staging=rename,staging_suffix=.tmp; do
@@ -139,6 +146,9 @@ else
     python3 -u tests/replace.py "$aux" rename
     umount "$aux"
     if [[ $mode == pressure ]]; then
+        mount_cache "$aux"
+        python3 -u tests/resident.py "$aux"
+        umount "$aux"
         mount -t evictfs -o nodev,nosuid,noexec,size=24M,max_files=32 none "$aux"
         gcc -O2 -Wall -Wextra -Werror -Wl,-z,now tests/charge.c -o tests/charge
         python3 -u tests/cgroup.py "$aux" "$PWD/tests/charge"
