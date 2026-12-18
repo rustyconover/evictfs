@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">evictfs</title>
+  <path fill="#007e7b" fill-rule="evenodd" d="
+    M62 29 105 72V82H41
+    C42.5 92.5 51 100 61.5 100 69 100 75.5 96.5 79 90H104
+    C98 108.5 82 120 61 120 35 120 14 100 14 74.5 14 49 35 29 62 29Z
+    M42 66H79C78 56 71 49 61 49 51.5 49 44 55.5 42 66Z"/>
+  <path fill="#ed742b" fill-rule="evenodd" d="
+    M70 30V13Q70 8 75 8H95Q97 8 99 10L112 23Q114 25 114 27V60
+    Q114 64 110 64H104Z
+    M96 12V26H110Z"/>
+</svg>

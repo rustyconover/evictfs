@@ -1,4 +1,4 @@
-# evictfs
+# <img src="docs/images/evictfs.svg" width="42" height="42" align="middle" alt=""> evictfs
 
 [![Kernel compatibility](https://github.com/rustyconover/evictfs/actions/workflows/kernel.yml/badge.svg?branch=main)](https://github.com/rustyconover/evictfs/actions/workflows/kernel.yml)
 [![Docs and benchmarks](https://github.com/rustyconover/evictfs/actions/workflows/docs.yml/badge.svg?branch=main)](https://github.com/rustyconover/evictfs/actions/workflows/docs.yml)
