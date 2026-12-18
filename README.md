@@ -121,3 +121,7 @@ metadata and other processes. If all candidates are busy, a fill can fail
 with `ENOSPC`. Check writes and close errors before publishing a staged file.
 
 [Writing and error handling](WRITES.md) · [Mount options and counters](docs/reference.md) · [VM setup and tests](docs/testing.md)
+
+## License
+
+evictfs is licensed under the [GNU General Public License, version 2 only](LICENSE) (`GPL-2.0-only`).
