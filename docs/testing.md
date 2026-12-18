@@ -15,6 +15,7 @@ make build     # build evictfs.ko in the guest
 make test      # build, load, mount, exercise, unmount and unload
 make pressure  # guest-wide pressure and isolated cgroup v2 tests
 make apps      # run stock DuckDB cache_httpfs and NGINX in the guest
+make compat    # exercise pip, Apache mod_cache_disk and ccache in the guest
 make stress    # 30 seconds by default, or STRESS_SECONDS=300 make stress
 make saturation # concurrent stress at the page and file limits
 make benchmark # run paired tmpfs comparisons and the shared-pressure test
@@ -89,6 +90,45 @@ boots a diskless QEMU machine using a small C test as PID 1. This exercises
 module lifetime, publication, mappings and concurrent reclaim independently of
 the Python suite. It does not change the normal guest kernel or bootloader.
 The guest retains build artifacts and the log in `~/evictfs-debug/console.log`.
+
+## Application compatibility
+
+`make compat` runs [three client tests](../tests/compat.py) on fresh 8 MiB
+mounts. It installs Debian's `python3-pip`, `apache2-bin` and `ccache` in the
+guest if missing. Apache runs as the guest user, listens on loopback and
+exits after the test. All test data comes from local fixtures.
+
+Three consecutive runs passed on Debian ARM64, Linux 6.12.122, at module
+revision `5d366f3`.
+
+| Client | `staging_suffix` | Observed behavior |
+|---|---|---|
+| pip 25.1.1 HTTP cache | `.tmp` | Downloaded an identical wheel after losing either metadata or body. |
+| Apache 2.4.72 `mod_cache_disk` | `aptmp??????` | Refilled either missing file and served the correct response. Logged AH00708 for a missing body and AH00731 on a full mount. |
+| ccache 4.11.2 file storage | `.tmp` | Four workers compiled 16 distinct sources. All repeat builds hit and matched uncached GCC output. |
+
+For pip and Apache, the test keeps one file open during reclaim to evict
+its partner, then reverses the roles and finally evicts both. Including
+the cold and warm requests, each client made four origin GETs for eight
+requests. A separate test reserves the entire page budget and checks that
+each client still delivers correct output and can cache again afterward.
+
+For ccache, use `CCACHE_REMOTE_ONLY=1` and
+`CCACHE_REMOTE_STORAGE=file:///mnt/cache` with `CCACHE_DIR` on a regular
+filesystem. The file backend logged a failed `CACHEDIR.TAG` creation but
+stored and reused the objects. Putting `CCACHE_DIR` itself on evictfs
+produced hits alongside lock and heartbeat errors. Avoid that configuration.
+
+### Additional manual checks
+
+These were short probes on the same VM, separate from `make compat`.
+
+| Client | Observed limit |
+|---|---|
+| Django 4.2.30 `FileBasedCache` | With `tmp????????`, 25 updates, eviction and refill worked. `touch()` opened the published file for writing and got `EPERM`. |
+| sccache 0.10.0 | With `.sccachetmp??????`, writes succeeded but all four builds missed. Explicit timestamp updates with `utimensat()` returned `EPERM`. A regular directory gave a miss followed by a hit. |
+| Go 1.24.4 `GOCACHE` | With `.tmp`, both builds produced the expected archive but exited with status 1. Direct creation of cache entries and `trim.txt` failed. |
+| Hugging Face Hub 2.8.0 | A synthetic model downloaded from loopback into a regular directory. With `.tmp`, evictfs blocked the lock file. With `.lock` or `.incomplete`, it blocked the temporary reference file. |
 
 ### Race diagnostics
 

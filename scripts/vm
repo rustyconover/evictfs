@@ -63,7 +63,7 @@ setup)
             build-essential kmod python3 nfs-kernel-server "linux-headers-$(uname -r)"
     '
     ;;
-build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|apps|diagnostic|kcsan|x86|dcache-control)
+build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|apps|compat|diagnostic|kcsan|x86|dcache-control)
     vm_running || vm_start
     # Keep build output and all privileged operations in the Linux guest.
     guest sh -ec 'mkdir -p "$HOME/evictfs"'
@@ -77,6 +77,16 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|
     guest bash -ec 'cd "$HOME/evictfs"; make -C "/lib/modules/$(uname -r)/build" M="$PWD" W=1 modules'
     if [[ $1 == apps ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; bash tests/apps.sh'
+    elif [[ $1 == compat ]]; then
+        guest bash -ec '
+            cd "$HOME/evictfs"
+            if ! python3 -m pip --version || ! command -v ccache || [[ ! -x /usr/sbin/apache2 ]]; then
+                sudo apt-get update
+                sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                    python3-pip ccache apache2-bin
+            fi
+            python3 -u tests/compat.py
+        '
     elif [[ $1 == benchmark ]]; then
         mkdir -p bench/results
         guest bash -ec 'cd "$HOME/evictfs"; gcc -O2 -Wall -Wextra -Werror -pthread bench/bench.c -o bench/runner
@@ -106,5 +116,5 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|
 stop)
     vm_stop
     ;;
-*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|apps|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
+*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|apps|compat|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
 esac
