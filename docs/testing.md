@@ -21,6 +21,7 @@ make saturation # concurrent stress at the page and file limits
 make benchmark # run paired tmpfs comparisons and the shared-pressure test
 make profile   # compare ordinary and pinned opens, then trace lock contention
 make duplicate # time creation and copying of a writable version
+make al2023    # boot packaged Amazon Linux 6.12 and 6.18 kernels under QEMU
 make diagnostic # build and boot a separate kernel with KASAN and lockdep
 make kcsan     # rebuild with KCSAN and lockdep instead of KASAN
 make x86       # cross-build and boot an x86-64 KASAN and lockdep kernel (no MEMCG)
@@ -33,13 +34,86 @@ make stop      # release guest RAM
 
 Build and test targets restart a stopped VM. Run tests only in this disposable
 guest. They use guest root, load unsigned kernel code and request guest-wide
-slab reclaim with drop_caches=2. The pressure case separately creates 768
+slab reclaim with `drop_caches=2`. The pressure test first syncs and drops
+clean page-cache data with `drop_caches=1` so prior builds and RPM extraction
+do not trigger eviction during setup. It then creates 768
 idle 2 MiB files and grows an anonymous working set until Linux starts evicting
 objects. The exact number reclaimed varies. The sanitizer targets build their own kernels.
 Run one target at a time. The regular targets use the same module and guest.
 
 The [userspace eviction benchmark](../bench/sidebyside/README.md) needs an
 8 GiB guest. The default 3 GiB VM is too small.
+
+## Amazon Linux 2023
+
+Each cell records a successful module build and boot of the corresponding
+Amazon kernel under QEMU. The guest runs a small test program as PID 1.
+These runs cover the kernel and module only. The EC2 AMI, DNF installation
+and module signing policy still need a trial on a live instance.
+
+| Kernel release | ARM64 | x86-64 |
+|---|---|---|
+| `6.12.120-145.219.amzn2023` | Pass | Pass |
+| `6.18.65-133.195.amzn2023` | Pass | Pass |
+
+Each boot loads and unloads evictfs three times. Tests cover mount and
+remount options, quotas, directory operations, staging, replacement with
+open readers, lock files, mappings, pipes and forced reclaim. A separate
+writer publishes 96 MiB in a cgroup with `memory.high=16 MiB` and
+`memory.max=64 MiB`. The oldest idle file must disappear while an open
+file stays readable. Fault injection and KASAN run separately on the
+Debian diagnostic kernel.
+
+On Apple Silicon, run `make setup` once and then `make al2023` for ARM64.
+On a native ARM64 or x86-64 Linux build host, run `bash tests/al2023.sh`.
+The [CI workflow](../.github/workflows/kernel.yml) lists Ubuntu dependencies
+for each architecture. The [test script](../tests/al2023.sh) downloads the
+kernel and matching development RPMs, verifies [pinned SHA-256 hashes](../tests/al2023.sha256)
+and extracts them in a temporary directory. It never installs a kernel or
+loads the module on the build host. To test another matching pair directly,
+run `bash tests/boot-kernel.sh /path/to/kernel-build /path/to/vmlinuz`.
+
+The initial runs used Debian GCC 14 on ARM64, cross-compiling for x86-64.
+Kbuild reported a compiler mismatch with Amazon GCC 11 and skipped BTF
+generation because the RPMs omit `vmlinux`. The test kernels allowed
+unsigned modules. If an instance requires signed modules, use a module
+signed by a key the kernel trusts or run the QEMU tests instead.
+
+## Manual setup
+
+In a disposable VM with matching kernel headers, build tools and Python 3,
+run this from the repository root. The two-file limit makes eviction visible
+without putting the VM under memory pressure.
+
+```sh
+make -C "/lib/modules/$(uname -r)/build" M="$PWD" modules
+sudo insmod ./evictfs.ko
+cache=$(mktemp -d)
+sudo mount -t evictfs -o nodev,nosuid,noexec,size=16M,max_files=2,max_dirs=8,staging=rename none "$cache"
+sudo chown "$(id -u)" "$cache"
+
+python3 - "$cache" <<'PY'
+import os, sys
+from pathlib import Path
+
+os.chdir(sys.argv[1])
+
+def publish(name):
+    stage = Path(name + ".tmp")
+    stage.write_text(name)
+    stage.rename(name)
+
+publish("a")
+with open("a") as reader:
+    publish("b")
+    publish("c")  # evicts b while a is open
+    print(sorted(os.listdir()), reader.read())  # ['a', 'c'] a
+PY
+
+sudo umount "$cache"
+rmdir "$cache"
+sudo rmmod evictfs
+```
 
 ## Test coverage
 

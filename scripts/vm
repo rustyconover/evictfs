@@ -63,13 +63,27 @@ setup)
             build-essential kmod python3 nfs-kernel-server "linux-headers-$(uname -r)"
     '
     ;;
-build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|duplicate|profile|sidebyside|apps|compat|diagnostic|kcsan|x86|dcache-control)
+build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|duplicate|profile|sidebyside|apps|compat|al2023|diagnostic|kcsan|x86|dcache-control)
     vm_running || vm_start
     # Keep build output and all privileged operations in the Linux guest.
     guest sh -ec 'mkdir -p "$HOME/evictfs"'
     # Extract with fresh mtimes (-m): copied sources keep the host's times,
     # which can be older than a module built from a different tree.
-    COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c tests bench/*.c bench/*.py bench/sidebyside/*.c bench/sidebyside/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -mxf -'
+    COPYFILE_DISABLE=1 tar --no-xattrs -cf - Makefile evictfs.c compat.h tests bench/*.c bench/*.py bench/sidebyside/*.c bench/sidebyside/*.py | guest sh -ec 'tar -C "$HOME/evictfs" -mxf -'
+    if [[ $1 == al2023 ]]; then
+        guest bash -ec '
+            cd "$HOME/evictfs"
+            if [[ $(uname -m) == aarch64 ]]; then qemu=arm; else qemu=x86; fi
+            if ! command -v rpm2cpio >/dev/null || ! command -v cpio >/dev/null ||
+               ! command -v curl >/dev/null || ! command -v "qemu-system-$(uname -m)" >/dev/null; then
+                sudo apt-get update
+                sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                    rpm2cpio cpio curl libelf-dev "qemu-system-$qemu"
+            fi
+            bash tests/al2023.sh
+        '
+        exit
+    fi
     if [[ $1 == diagnostic || $1 == kcsan || $1 == x86 || $1 == dcache-control ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; bash tests/diagnostic.sh "$@"' -- "$1" "${KCSAN_UNFILTERED:-0}" "${KCSAN_COLLECT:-0}" "${KCSAN_SKIP_WATCH:-}"
         exit
@@ -123,5 +137,5 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|duplicate|p
 stop)
     vm_stop
     ;;
-*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|duplicate|profile|sidebyside|apps|compat|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
+*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|duplicate|profile|sidebyside|apps|compat|al2023|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
 esac

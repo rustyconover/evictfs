@@ -10,7 +10,7 @@ Use it for data you can fetch or compute again, such as an
 [remote file cached by DuckDB](WRITES.md#duckdb-cache_httpfs).
 Keep databases, write-ahead logs and spill files on reliable storage.
 
-> **Experimental kernel module for Linux 6.12.** Use a disposable VM and
+> **Experimental kernel module for Linux 6.12 and 6.18.** Use a disposable VM and
 > trusted cache workers. Applications must handle cache misses on open.
 
 ## Why whole files?
@@ -79,41 +79,27 @@ These synthetic runs predate the second-chance policy. See the
 [workload and per-run results](bench/sidebyside/README.md) and the separate
 [read throughput comparison with tmpfs](bench/README.md).
 
-## Try it on Linux 6.12
+## Try it on Amazon Linux 2023
 
-In a disposable VM with matching kernel headers, build tools and Python 3,
-run this from the repository root. The two-file limit makes eviction visible
-without putting the VM under memory pressure.
+Launch a disposable x86-64 or Graviton instance with an
+[Amazon Linux 2023 AMI](https://docs.aws.amazon.com/linux/al2023/ug/kernel-update.html)
+running **6.12 or 6.18**. Check with `uname -r`. Older instances running
+6.1 are unsupported. As `ec2-user`, run
 
 ```sh
-make -C "/lib/modules/$(uname -r)/build" M="$PWD" modules
-sudo insmod ./evictfs.ko
-cache=$(mktemp -d)
-sudo mount -t evictfs -o nodev,nosuid,noexec,size=16M,max_files=2,max_dirs=8,staging=rename none "$cache"
-sudo chown "$(id -u)" "$cache"
-
-python3 - "$cache" <<'PY'
-import os, sys
-from pathlib import Path
-
-os.chdir(sys.argv[1])
-
-def publish(name):
-    stage = Path(name + ".tmp")
-    stage.write_text(name)
-    stage.rename(name)
-
-publish("a")
-with open("a") as reader:
-    publish("b")
-    publish("c")  # evicts b while a is open
-    print(sorted(os.listdir()), reader.read())  # ['a', 'c'] a
-PY
-
-sudo umount "$cache"
-rmdir "$cache"
-sudo rmmod evictfs
+sudo dnf install -y git
+git clone https://github.com/rustyconover/evictfs.git
+cd evictfs
+./scripts/try-evictfs
 ```
+
+The script installs matching build packages, builds the module and uses
+`sudo` to load it. It holds `a` open in a two-file cache, then adds `b`
+and `c`. Only `b` should disappear. The script unmounts the cache and
+unloads the module. Installed packages remain until you terminate the VM.
+
+See the [tested kernels](docs/testing.md#amazon-linux-2023) and
+[manual setup](docs/testing.md#manual-setup) for other Linux VMs.
 
 Set all three limits for real workloads. They default to unlimited.
 `size` covers page-rounded file lengths, including holes. Leave room for

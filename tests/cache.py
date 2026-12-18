@@ -250,6 +250,11 @@ if os.environ.get("PRESSURE") == "1":
     with open("/proc/meminfo") as info:
         total_kib = int(info.readline().split()[1])
     assert 2 * 1024**2 < total_kib < 4 * 1024**2, "expected the 3 GiB guest"
+    # Start from a cold disk cache. Extracted kernel packages can otherwise
+    # trigger reclaim during setup, before the oldest file can be reopened.
+    os.sync()
+    with open("/proc/sys/vm/drop_caches", "w") as drop:
+        drop.write("1\n")
     # Interleave cache ages across subtrees to check the mount-wide LRU.
     buckets = ["left/objects", "right/objects"]
     for bucket in buckets:

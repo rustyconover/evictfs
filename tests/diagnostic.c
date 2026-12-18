@@ -23,6 +23,13 @@
 	fprintf(stderr, "FAIL line %d: %s (%s)\n", __LINE__, #cond, strerror(errno)); \
 	_exit(1); } } while (0)
 
+/* Distribution kernels normally omit the debug fault-injection interface. */
+#ifdef EVICTFS_DISTRO
+static const int inject_faults = 0;
+#else
+static const int inject_faults = 1;
+#endif
+
 static void reclaim(void)
 {
 	int fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
@@ -315,16 +322,18 @@ static void snapshot_publication(void)
 	 * Fail only the 64 KiB copy. Slab and dentry allocations stay below
 	 * order 4 and would otherwise absorb a single injected failure.
 	 */
-	setting(FAIL_ALLOC "task-filter", "Y");
-	setting(FAIL_ALLOC "min-order", "4");
-	setting(FAIL_ALLOC "times", "-1");
-	setting(FAIL_ALLOC "probability", "100");
-	CHECK(inject_linkat(fd, "/cache/spliced") == -1 && errno == ENOMEM);
-	setting(FAIL_ALLOC "min-order", "0");
-	setting(FAIL_ALLOC "probability", "0");
-	/* A failed publication leaves a writable builder. */
-	p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	CHECK(p != MAP_FAILED && p[0] == 'S' && !munmap(p, 4096));
+	if (inject_faults) {
+		setting(FAIL_ALLOC "task-filter", "Y");
+		setting(FAIL_ALLOC "min-order", "4");
+		setting(FAIL_ALLOC "times", "-1");
+		setting(FAIL_ALLOC "probability", "100");
+		CHECK(inject_linkat(fd, "/cache/spliced") == -1 && errno == ENOMEM);
+		setting(FAIL_ALLOC "min-order", "0");
+		setting(FAIL_ALLOC "probability", "0");
+		/* A failed publication leaves a writable builder. */
+		p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		CHECK(p != MAP_FAILED && p[0] == 'S' && !munmap(p, 4096));
+	}
 	CHECK(!linkat(fd, "", AT_FDCWD, "/cache/spliced", AT_EMPTY_PATH));
 	CHECK(!close(fd));
 
@@ -362,7 +371,7 @@ static void snapshot_publication(void)
 	reclaim();
 	CHECK(access("/cache/spliced", F_OK) == -1 && errno == ENOENT);
 	CHECK(access("/cache/vmspliced", F_OK) == -1 && errno == ENOENT);
-	puts("PASS publication snapshots folios held by pipes, allocation failure keeps the builder");
+	puts("PASS publication snapshots folios held by pipes");
 }
 
 static void named_publication(void)
@@ -456,6 +465,10 @@ static void coordination_files(void)
 
 	CHECK(!mount("none", "/cache", "evictfs", MS_NOSUID | MS_NODEV,
 		     "size=16K,max_files=4,staging=rename,lockfiles"));
+	CHECK(!mount(NULL, "/cache", NULL, MS_REMOUNT | MS_NOSUID | MS_NODEV,
+		     "size=16K,staging=rename,lockfiles"));
+	CHECK(mount(NULL, "/cache", NULL, MS_REMOUNT | MS_NOSUID | MS_NODEV,
+		    "size=32K") == -1 && errno == EINVAL);
 	CHECK(!symlink("worker", lock));
 	fd = open(stage, O_CREAT | O_EXCL | O_RDWR, 0600);
 	CHECK(fd >= 0 && write(fd, "x", 1) == 1 && !close(fd));
@@ -476,6 +489,54 @@ static void coordination_files(void)
 	puts("PASS rename staging, explicit timestamps and lock lifetime");
 }
 
+/* Test real memcg pressure separately from explicit slab reclaim. */
+static void distro_pressure(void)
+{
+	static char block[65536];
+	int status;
+	pid_t pid;
+
+	CHECK(!mkdir("/groups", 0755));
+	CHECK(!mount("none", "/groups", "cgroup2", 0, NULL));
+	setting("/groups/cgroup.subtree_control", "+memory");
+	CHECK(!mkdir("/groups/cache", 0755));
+	setting("/groups/cache/memory.high", "16777216");
+	setting("/groups/cache/memory.max", "67108864");
+	CHECK(!mount("none", "/cache", "evictfs", MS_NOSUID | MS_NODEV, "size=128M"));
+	pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		unsigned char byte;
+		int pin;
+
+		setting("/groups/cache/cgroup.procs", "0");
+		pin = publish("/cache/pin", 42);
+		memset(block, 'A', sizeof(block));
+		for (int i = 0; i < 96; i++) {
+			char path[64];
+			int fd = open("/cache", O_TMPFILE | O_RDWR, 0600);
+
+			CHECK(fd >= 0);
+			for (int j = 0; j < 16; j++)
+				CHECK(write(fd, block, sizeof(block)) == sizeof(block));
+			snprintf(path, sizeof(path), "/cache/%d", i);
+			CHECK(!linkat(fd, "", AT_FDCWD, path, AT_EMPTY_PATH));
+			CHECK(!close(fd));
+		}
+		CHECK(access("/cache/0", F_OK) == -1 && errno == ENOENT);
+		CHECK(!access("/cache/pin", F_OK));
+		CHECK(pread(pin, &byte, 1, 0) == 1 && byte == 42);
+		CHECK(!close(pin));
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+	CHECK(!umount("/cache"));
+	CHECK(!rmdir("/groups/cache"));
+	CHECK(!umount("/groups"));
+	CHECK(!rmdir("/groups"));
+	puts("PASS cgroup pressure, pinned reader and 96 MiB through a 64 MiB limit");
+}
+
 static void exercise(void)
 {
 	pid_t pid;
@@ -484,7 +545,8 @@ static void exercise(void)
 
 	CHECK(!mount("none", "/cache", "evictfs", MS_NOSUID | MS_NODEV, "size=1M,max_files=128,max_dirs=3,staging_suffix=.tmp"));
 	named_publication();
-	allocation_failures();
+	if (inject_faults)
+		allocation_failures();
 	snapshot_publication();
 	close(publish("/cache/test", 42));
 	fd = open("/cache/test", O_RDONLY);
@@ -530,7 +592,8 @@ static void exercise(void)
 int main(void)
 {
 	CHECK(getpid() == 1);
-	CHECK(!mount("debugfs", "/debug", "debugfs", 0, NULL));
+	if (inject_faults)
+		CHECK(!mount("debugfs", "/debug", "debugfs", 0, NULL));
 	CHECK(!mount("proc", "/proc", "proc", 0, NULL));
 	for (int i = 0; i < 3; ++i) {
 		int fd = open("/evictfs.ko", O_RDONLY);
@@ -538,12 +601,14 @@ int main(void)
 		CHECK(fd >= 0);
 		CHECK(!syscall(SYS_finit_module, fd, "", 0));
 		close(fd);
+		if (!inject_faults && i == 0)
+			distro_pressure();
 		quota_reclaim();
 		coordination_files();
 		exercise();
 		CHECK(!syscall(SYS_delete_module, "evictfs", O_NONBLOCK));
 	}
-	puts("PASS evictfs diagnostic kernel");
+	puts(inject_faults ? "PASS evictfs diagnostic kernel" : "PASS evictfs distribution kernel");
 	fflush(stdout);
 	reboot(RB_POWER_OFF);
 	return 1;

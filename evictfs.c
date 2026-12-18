@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Experimental object cache for Linux 6.12. */
+/* Experimental object cache for Linux. */
 #include <linux/delay.h>
 #include <linux/fs.h>
+#include <linux/fs_context.h>
+#include <linux/fs_parser.h>
 #include <linux/highmem.h>
 #include <linux/list_lru.h>
 #include <linux/memcontrol.h>
@@ -18,6 +20,8 @@
 #include <linux/statfs.h>
 #include <linux/uio.h>
 #include <linux/xattr.h>
+
+#include "compat.h"
 
 /* File lengths include holes. Resident counters use base pages. */
 struct cache_stats {
@@ -472,7 +476,7 @@ static const struct file_operations object_fops = {
  */
 static struct address_space_operations cache_aops __ro_after_init;
 
-static int cache_write_begin(struct file *file, struct address_space *mapping,
+static int cache_write_begin(cache_write_context *ctx, struct address_space *mapping,
 			     loff_t pos, unsigned int len, struct folio **out,
 			     void **fsdata)
 {
@@ -790,17 +794,16 @@ enum reclaim_reason { VM_SCAN, REAP_STAGE, FILE_LIMIT, PAGE_LIMIT, OOM_NOTIFY };
 struct cache_pick_state {
 	struct cache *c;
 	struct object *victim;
+	unsigned long budget;
 	unsigned int passes;
 };
 
 static enum lru_status cache_pick(struct list_head *item, struct list_lru_one *list,
-				  spinlock_t *lock, void *arg)
+				  CACHE_LRU_LOCK_ARG void *arg)
 {
 	struct cache_pick_state *st = arg;
 	struct object *obj = list_entry(item, struct object, pressure);
 
-	if (st->victim)
-		return LRU_STOP;
 	if (obj->referenced && st->passes < CACHE_PASSES) {
 		obj->referenced = false;
 		st->passes++;
@@ -808,6 +811,12 @@ static enum lru_status cache_pick(struct list_head *item, struct list_lru_one *l
 		return LRU_ROTATE;
 	}
 	st->victim = obj;
+	/*
+	 * LRU_STOP requires different lock ownership on 6.12 and 6.18.
+	 * Exhaust the walk budget so the walker rotates this candidate
+	 * and drops its own lock before we try to remove the object.
+	 */
+	st->budget = 0;
 	return LRU_ROTATE;
 }
 
@@ -832,20 +841,19 @@ static enum reclaim_result cache_reclaim_one(struct cache *c, bool staged,
 
 	spin_lock(&c->lock);
 	if (sc) {
-		struct cache_pick_state st = { .c = c };
-		unsigned long budget = CACHE_PASSES + 2;
+		struct cache_pick_state st = { .c = c, .budget = CACHE_PASSES + 1 };
 
 		list_lru_walk_one(&c->pressure, sc->nid, sc->memcg,
-				  cache_pick, &st, &budget);
+				  cache_pick, &st, &st.budget);
 		/*
 		 * A walk does not revisit what it rotated. If it reached the end
 		 * of a short list, everything left was passed over once and is
 		 * now eligible.
 		 */
-		if (!st.victim && st.passes && budget) {
-			budget = CACHE_PASSES + 2;
+		if (!st.victim && st.passes && st.budget) {
+			st.budget = CACHE_PASSES + 1;
 			list_lru_walk_one(&c->pressure, sc->nid, sc->memcg,
-					  cache_pick, &st, &budget);
+					  cache_pick, &st, &st.budget);
 		}
 		obj = st.victim;
 		if (obj)
@@ -1173,11 +1181,14 @@ static bool cache_emit(struct dir_context *ctx, const char *name, int len,
 		 * and its publication state remain stable until we return.
 		 */
 		struct qstr q = QSTR_INIT(name, len);
-		struct dentry *d = d_hash_and_lookup(it->parent, &q);
+		struct dentry *d;
 		struct object *obj;
 		bool hidden;
 
-		if (IS_ERR_OR_NULL(d))
+		/* evictfs uses the standard, case-sensitive dentry hash. */
+		q.hash = full_name_hash(it->parent, name, len);
+		d = d_lookup(it->parent, &q);
+		if (!d)
 			return true;
 		obj = d_is_positive(d) ? d_inode(d)->i_private : NULL;
 		hidden = !obj || obj->state == BUILDING;
@@ -1239,19 +1250,19 @@ static struct dentry *cache_lookup(struct inode *dir, struct dentry *d,
 static void cache_init_dir(struct mnt_idmap *idmap, struct inode *dir,
 			   struct inode *parent, umode_t mode);
 
-static int cache_mkdir(struct mnt_idmap *idmap, struct inode *parent,
+static cache_mkdir_result cache_mkdir(struct mnt_idmap *idmap, struct inode *parent,
 		       struct dentry *d, umode_t mode)
 {
 	struct cache *c = parent->i_sb->s_fs_info;
 	struct inode *dir = new_inode(parent->i_sb);
 
 	if (!dir)
-		return -ENOMEM;
+		return cache_mkdir_return(-ENOMEM);
 	spin_lock(&c->lock);
 	if (c->max_dirs && c->dirs >= c->max_dirs) {
 		spin_unlock(&c->lock);
 		iput(dir);
-		return -ENOSPC;
+		return cache_mkdir_return(-ENOSPC);
 	}
 	c->dirs++;
 	spin_unlock(&c->lock);
@@ -1263,7 +1274,7 @@ static int cache_mkdir(struct mnt_idmap *idmap, struct inode *parent,
 	if (d_unhashed(d))
 		d_rehash(d);
 	inode_set_mtime_to_ts(parent, inode_set_ctime_current(parent));
-	return 0;
+	return cache_mkdir_return(0);
 }
 
 static int cache_rmdir(struct inode *parent, struct dentry *d)
@@ -1602,68 +1613,85 @@ static int cache_statfs(struct dentry *root, struct kstatfs *buf)
 	return 0;
 }
 
-static int cache_options(struct cache *c, char *options)
+enum cache_param {
+	Opt_size, Opt_max_files, Opt_max_dirs, Opt_staging, Opt_suffix, Opt_lockfiles,
+};
+
+static const struct fs_parameter_spec cache_parameters[] = {
+	fsparam_string("size", Opt_size),
+	fsparam_string("max_files", Opt_max_files),
+	fsparam_string("max_dirs", Opt_max_dirs),
+	fsparam_string("staging", Opt_staging),
+	fsparam_string("staging_suffix", Opt_suffix),
+	fsparam_flag("lockfiles", Opt_lockfiles),
+	{}
+};
+
+static int cache_set_option(struct fs_context *fc, struct fs_parameter *param)
 {
-	char *option;
+	struct cache *c = fc->s_fs_info;
+	struct fs_parse_result result;
+	unsigned int shift = 0;
+	u64 value;
+	int opt;
 
-	while ((option = strsep(&options, ","))) {
-		u64 value;
-
-		if (!strcmp(option, "staging=rename")) {
-			if (cache_staging(c))
-				return -EINVAL;
-			c->stage_rename = true;
-		} else if (!strcmp(option, "lockfiles")) {
-			if (c->lockfiles)
-				return -EINVAL;
-			c->lockfiles = true;
-		} else if (!strncmp(option, "staging_suffix=", 15)) {
-			const char *suffix = option + 15;
-
-			if (cache_staging(c) || !*suffix || strchr(suffix, '/') ||
-			    strscpy(c->suffix, suffix, sizeof(c->suffix)) < 0)
-				return -EINVAL;
-		} else if (!strncmp(option, "size=", 5)) {
-			char *arg = option + 5;
-			size_t len = strlen(arg);
-			unsigned int shift = 0;
-
-			if (!len || c->max_pages)
-				return -EINVAL;
-			switch (arg[len - 1]) {
-			case 'K':
-			case 'k':
-				shift = 10;
-				break;
-			case 'M':
-			case 'm':
-				shift = 20;
-				break;
-			case 'G':
-			case 'g':
-				shift = 30;
-				break;
-			}
-			if (shift)
-				arg[len - 1] = '\0';
-			if (kstrtou64(arg, 10, &value) || value > (U64_MAX >> shift))
-				return -EINVAL;
-			c->max_pages = (value << shift) >> PAGE_SHIFT;
-			if (!c->max_pages)
-				return -EINVAL;
-		} else if (!strncmp(option, "max_dirs=", 9)) {
-			if (c->max_dirs || kstrtou64(option + 9, 10, &value) || !value)
-				return -EINVAL;
-			c->max_dirs = value;
-		} else if (!strncmp(option, "max_files=", 10)) {
-			if (c->max_files || kstrtou64(option + 10, 10, &value) || !value)
+	opt = fs_parse(fc, cache_parameters, param, &result);
+	if (opt < 0)
+		return opt;
+	switch (opt) {
+	case Opt_size:
+		if (c->max_pages || !param->size)
+			return -EINVAL;
+		switch (param->string[param->size - 1]) {
+		case 'K': case 'k':
+			shift = 10;
+			break;
+		case 'M': case 'm':
+			shift = 20;
+			break;
+		case 'G': case 'g':
+			shift = 30;
+			break;
+		}
+		if (shift)
+			param->string[param->size - 1] = '\0';
+		if (kstrtou64(param->string, 10, &value) || value > (U64_MAX >> shift))
+			return -EINVAL;
+		c->max_pages = (value << shift) >> PAGE_SHIFT;
+		return c->max_pages ? 0 : -EINVAL;
+	case Opt_max_files:
+	case Opt_max_dirs:
+		if (kstrtou64(param->string, 10, &value) || !value)
+			return -EINVAL;
+		if (opt == Opt_max_files) {
+			if (c->max_files)
 				return -EINVAL;
 			c->max_files = value;
-		} else if (*option) {
-			return -EINVAL;
+		} else {
+			if (c->max_dirs)
+				return -EINVAL;
+			c->max_dirs = value;
 		}
+		return 0;
+	case Opt_staging:
+		if (cache_staging(c) || strcmp(param->string, "rename"))
+			return -EINVAL;
+		c->stage_rename = true;
+		return 0;
+	case Opt_suffix:
+		if (cache_staging(c) || !param->size || param->size > NAME_MAX ||
+		    strpbrk(param->string, "/,"))
+			return -EINVAL;
+		strscpy(c->suffix, param->string, sizeof(c->suffix));
+		return 0;
+	case Opt_lockfiles:
+		if (c->lockfiles)
+			return -EINVAL;
+		c->lockfiles = true;
+		return 0;
+	default:
+		return -EINVAL;
 	}
-	return 0;
 }
 
 static int cache_show_options(struct seq_file *seq, struct dentry *root)
@@ -1685,60 +1713,50 @@ static int cache_show_options(struct seq_file *seq, struct dentry *root)
 	return 0;
 }
 
-/*
- * Limits and publication options are fixed for the life of the mount.
- * Without this hook, the legacy mount API silently ignores new values.
- * The legacy adapter prepends the show_options string, so one option can
- * appear twice. Check each option on its own against the current value.
+/* libmount may send both the previous value and its equivalent on
+ * remount (e.g. size=8192k followed by size=8M). Check each individually.
  */
-static int cache_remount(struct super_block *sb, int *flags, char *data)
+static int cache_parse_param(struct fs_context *fc, struct fs_parameter *param)
 {
-	struct cache *c = sb->s_fs_info;
-	struct cache *want;
-	char *option;
-	int ret = 0;
+	struct cache *want = fc->s_fs_info;
+	const struct cache *c;
+	int ret;
 
-	sync_filesystem(sb);
-	if (!data)
-		return 0;
-	want = kmalloc(sizeof(*want), GFP_KERNEL);
-	if (!want)
-		return -ENOMEM;
-	while (!ret && (option = strsep(&data, ","))) {
-		memset(want, 0, sizeof(*want));
-		if (cache_options(want, option) ||
-		    (want->max_pages && want->max_pages != c->max_pages) ||
-		    (want->max_files && want->max_files != c->max_files) ||
-		    (want->max_dirs && want->max_dirs != c->max_dirs) ||
-		    (want->stage_rename && !c->stage_rename) ||
-		    (want->lockfiles && !c->lockfiles) ||
-		    (want->suffix[0] && strcmp(want->suffix, c->suffix)))
-			ret = -EINVAL;
-	}
-	kfree(want);
-	return ret;
+	if (fc->purpose != FS_CONTEXT_FOR_RECONFIGURE)
+		return cache_set_option(fc, param);
+	c = fc->root->d_sb->s_fs_info;
+	memset(want, 0, sizeof(*want));
+	ret = cache_set_option(fc, param);
+	if (ret)
+		return ret;
+	if ((want->max_pages && want->max_pages != c->max_pages) ||
+	    (want->max_files && want->max_files != c->max_files) ||
+	    (want->max_dirs && want->max_dirs != c->max_dirs) ||
+	    (want->stage_rename && !c->stage_rename) ||
+	    (want->lockfiles && !c->lockfiles) ||
+	    (want->suffix[0] && strcmp(want->suffix, c->suffix)))
+		return -EINVAL;
+	return 0;
+}
+
+static int cache_reconfigure(struct fs_context *fc)
+{
+	return sync_filesystem(fc->root->d_sb);
 }
 
 static const struct super_operations cache_ops = {
 	.show_options = cache_show_options,
-	.remount_fs = cache_remount,
 	.show_stats = cache_show_stats,
 	.statfs = cache_statfs,
-	.drop_inode = generic_delete_inode,
+	.drop_inode = cache_drop_inode,
 	.evict_inode = cache_evict_inode,
 };
 
-static int cache_fill(struct super_block *sb, void *data, int silent)
+static int cache_fill(struct super_block *sb, struct fs_context *fc)
 {
-	struct cache *c;
+	struct cache *c = sb->s_fs_info;
 	struct inode *dir;
 
-	c = kzalloc(sizeof(*c), GFP_KERNEL);
-	if (!c)
-		return -ENOMEM;
-	sb->s_fs_info = c;
-	if (cache_options(c, data) || (c->lockfiles && !c->stage_rename))
-		return -EINVAL;
 	sb->s_magic = 0x45564943;
 	sb->s_op = &cache_ops;
 	sb->s_blocksize = PAGE_SIZE;
@@ -1746,7 +1764,7 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	/* Never keep negative dentries. cache_lookup never creates them. */
-	sb->s_d_op = &simple_dentry_operations;
+	cache_set_dentry_ops(sb);
 	/* cache_link rejects additional hard links to regular files. */
 	sb->s_max_links = UINT_MAX;
 	spin_lock_init(&c->lock);
@@ -1781,10 +1799,35 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	return 0;
 }
 
-static struct dentry *cache_mount(struct file_system_type *type, int flags,
-				   const char *dev, void *data)
+static int cache_get_tree(struct fs_context *fc)
 {
-	return mount_nodev(type, flags, data, cache_fill);
+	struct cache *c = fc->s_fs_info;
+
+	if (c->lockfiles && !c->stage_rename)
+		return -EINVAL;
+	return get_tree_nodev(fc, cache_fill);
+}
+
+/* get_tree_nodev transfers s_fs_info to the superblock on creation. */
+static void cache_free_context(struct fs_context *fc)
+{
+	kfree(fc->s_fs_info);
+}
+
+static const struct fs_context_operations cache_context_ops = {
+	.free = cache_free_context,
+	.parse_param = cache_parse_param,
+	.get_tree = cache_get_tree,
+	.reconfigure = cache_reconfigure,
+};
+
+static int cache_init_context(struct fs_context *fc)
+{
+	fc->s_fs_info = kzalloc(sizeof(struct cache), GFP_KERNEL);
+	if (!fc->s_fs_info)
+		return -ENOMEM;
+	fc->ops = &cache_context_ops;
+	return 0;
 }
 
 static void cache_kill(struct super_block *sb)
@@ -1804,7 +1847,8 @@ static void cache_kill(struct super_block *sb)
 static struct file_system_type evictfs = {
 	.owner = THIS_MODULE,
 	.name = "evictfs",
-	.mount = cache_mount,
+	.init_fs_context = cache_init_context,
+	.parameters = cache_parameters,
 	.kill_sb = cache_kill,
 };
 

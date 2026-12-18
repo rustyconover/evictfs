@@ -83,7 +83,7 @@ else
         collect=1
         extra="panic_on_warn=0${4:+ kcsan.skip_watch=$4}"
     fi
-    cp Makefile evictfs.c "$work/module/"
+    cp Makefile evictfs.c compat.h "$work/module/"
     make -s -C "$src" M="$work/module" W=1 modules
     cp "$work/module/evictfs.ko" "$work/root/"
     "$cc" -Wall -Wextra -Werror -O2 -static tests/diagnostic.c -o "$work/root/init"

@@ -1,0 +1,67 @@
+#!/bin/bash
+# Disposable Linux VM only. Build locally and leave no mount or module behind.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+release=$(uname -r)
+case $release in
+    6.12.*) branch=6.12 ;;
+    6.18.*) branch=6.18 ;;
+    *) echo "Use a Linux 6.12 or 6.18 test VM. Found $release." >&2; exit 1 ;;
+esac
+if [[ -d /sys/module/evictfs ]]; then
+    echo "evictfs is already loaded. Use a fresh test VM." >&2
+    exit 1
+fi
+if [[ $release == *.amzn2023.* ]]; then
+    sudo dnf install -y gcc make elfutils-libelf-devel kmod python3 "kernel$branch-devel-$release"
+fi
+headers="/lib/modules/$release/build"
+if [[ ! -f $headers/Makefile ]]; then
+    echo "Install matching kernel development files for $release." >&2
+    exit 1
+fi
+work=$(mktemp -d)
+loaded=0
+mounted=0
+cleanup() {
+    trap - EXIT
+    if ((mounted)); then sudo umount "$work/cache"; fi
+    if ((loaded)); then sudo rmmod evictfs; fi
+    rm -rf "$work/module"
+    rmdir "$work/cache" "$work"
+}
+mkdir "$work/module" "$work/cache"
+trap cleanup EXIT
+cp Makefile evictfs.c compat.h "$work/module/"
+make -s -C "$headers" M="$work/module" modules
+sudo insmod "$work/module/evictfs.ko"
+loaded=1
+sudo mount -t evictfs -o nodev,nosuid,noexec,size=16M,max_files=2,max_dirs=8,staging=rename none "$work/cache"
+mounted=1
+sudo chown "$(id -u)" "$work/cache"
+python3 - "$work/cache" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+os.chdir(sys.argv[1])
+
+
+def publish(key):
+    stage = Path(key + ".tmp")
+    stage.write_bytes(key.encode())
+    if stage.name in os.listdir():
+        raise RuntimeError("unfinished file was visible")
+    stage.rename(key)
+
+
+publish("a")
+with open("a", "rb") as reader:
+    publish("b")
+    publish("c")
+    if sorted(os.listdir()) != ["a", "c"] or reader.read() != b"a" or Path("c").read_bytes() != b"c":
+        raise RuntimeError("unexpected cache contents")
+print("PASS Two-file cache kept the open file a and evicted b to make room for c.")
+PY
+cleanup
+echo "Unmounted the cache and unloaded evictfs."
