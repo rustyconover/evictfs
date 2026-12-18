@@ -57,6 +57,11 @@ expect(errno.EPERM, os.setxattr, "final", key, b"bad")
 expect(errno.EPERM, os.rename, "final", "elsewhere")
 expect(errno.EPERM, os.open, "final", os.O_WRONLY)
 os.utime("final")
+timestamps = (1700000000123456789, 1700000000987654321)
+os.utime("final", ns=timestamps)
+st = os.stat("final")
+assert (st.st_atime_ns, st.st_mtime_ns) == timestamps
+expect(errno.EPERM, os.chmod, "final", 0o644)
 old = os.open("final", os.O_RDONLY)
 assert stats()["pinned_files"] == 1
 print("PASS hidden construction, close before rename, metadata and immutable publication")

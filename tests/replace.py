@@ -11,7 +11,7 @@ from common import build, expect, libc, publish, reclaim, stats
 
 os.chdir(sys.argv[1])
 staging = len(sys.argv) > 2
-mode = "staging" if staging else "O_TMPFILE"
+mode = sys.argv[2] if staging else "O_TMPFILE"
 page = mmap.PAGESIZE
 os.mkdir("objects")
 os.mkdir("incoming")

@@ -4,17 +4,25 @@
 
 ## Directories and publication
 
-Create nested directories with `mkdir` on either mount type. They stay
+Create nested directories with `mkdir` in any publication mode. They stay
 in place across cache misses and memory pressure. Remove empty directories
 with `rmdir` or move a subtree with `rename`. All directories share the
 mount's file LRU and limits. The shrinker skips busy parents and only
 removes individual idle files.
 
 On default mounts, `linkat` publishes an unnamed builder under a new name.
-A published file can then be renamed over another key. On mounts with
-`staging_suffix`, only the creating process can rename a file and the source
-must be a private stage. Both paths support cross-directory replacement on
-the same mount. See [replacing a cache entry](../WRITES.md#replacing-a-cache-entry).
+A published file can then be renamed over another key. All publication
+modes support cross-directory replacement on the same mount.
+
+| Mount option | Effect |
+|---|---|
+| `staging=rename` | New named files stay private until the creator renames them. Sealed files can also be moved. |
+| `staging_suffix=PATTERN` | Restrict temporary names to a matching suffix. Renaming a sealed file is disallowed. Incompatible with `staging=rename`. |
+| `lockfiles` | Requires `staging=rename`. Reserve [control names](../WRITES.md#lock-files) for mutable, non-evictable coordination files. |
+
+Both staging modes support explicit timestamp changes on published files.
+The eviction order uses opens and releases independently of those timestamps.
+See [replacing a cache entry](../WRITES.md#replacing-a-cache-entry).
 
 ## Capacity limits
 
@@ -123,6 +131,9 @@ Each evictfs mount reports a separate snapshot.
 - `hits` counts accepted reader opens of published files. `misses` counts
   ordinary failed LOOKUP_OPEN name lookups. These exclude metadata probes,
   O_PATH handles and creation requests for missing names.
+- `control_files` counts live coordination inodes including lock symlinks and
+  unlinked control files held open. They are excluded from published file
+  totals and hit counts. Use `statvfs` to check remaining capacity.
 - `dirs` counts live non-root directory inodes against the directory quota.
 - `scans` counts shrinker passes. `evictions` and `evicted_bytes` count
   published files removed by either memory pressure or capacity reclaim.
@@ -154,11 +165,12 @@ Each evictfs mount reports a separate snapshot.
 ## Scope and open questions
 
 This is a cache for trusted VM experiments. Published files cannot be
-rewritten in place. There are no symbolic links, additional hard links
-or per-cgroup quotas. Only staging mounts allow explicit `unlink()`.
-Without limits, writers can exhaust RAM. Filesystem freeze is unsupported.
-Limits and the staging suffix are
-fixed at mount time. Remounting with a different value fails with EINVAL.
+rewritten in place. There are no additional hard links or per-cgroup
+quotas. Only staging mounts allow explicit `unlink()`. With `lockfiles`,
+only `.lock` symlinks with targets of 1–255 bytes are allowed. Targets
+cannot contain a slash or equal `.` or `..`. Each uses one page and a file
+slot. Without limits, writers can exhaust RAM. Filesystem freeze is
+unsupported. Limits and publication options are fixed at mount time. Remounting with a different value fails with EINVAL.
 `/proc/mounts` shows the current values.
 
 ### Trust model

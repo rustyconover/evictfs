@@ -21,7 +21,7 @@
 
 /* All byte counters are logical file lengths, including sparse holes. */
 struct cache_stats {
-	u64 files, bytes, idle_bytes;
+	u64 files, bytes, idle_bytes, control_files;
 	u64 hits, misses, scans, evictions, evicted_bytes, replacements;
 	u64 quota_evictions, quota_failures, reaped, oom_evictions, second_chances;
 };
@@ -39,6 +39,7 @@ struct cache {
 	struct list_head staging;
 	unsigned long staged;
 	char suffix[NAME_MAX + 1];
+	bool stage_rename, lockfiles;
 	unsigned long count;
 	struct cache_stats stats;
 	u64 max_pages, used_pages, max_files, used_files, max_dirs, dirs;
@@ -62,8 +63,18 @@ struct object {
 	bool referenced; /* opened since its last second chance; c->lock */
 	atomic_t build_error; /* first failure, shared by all open descriptions */
 	u64 size, pages;
-	enum { BUILDING, PUBLISHED, EVICTED } state;
+	enum { BUILDING, PUBLISHED, EVICTED, CONTROL } state;
 };
+
+static bool cache_staging(const struct cache *c)
+{
+	return c->stage_rename || c->suffix[0];
+}
+
+static bool cache_writable(const struct object *obj)
+{
+	return obj->state == BUILDING || obj->state == CONTROL;
+}
 
 /* Caller holds c->lock. Published objects have a fixed length. */
 static void cache_idle(struct cache *c, struct object *obj)
@@ -93,21 +104,21 @@ static int cache_open(struct inode *inode, struct file *file)
 	spin_lock(&c->lock);
 	if (obj->creator && !(file->f_mode & FMODE_CREATED))
 		ret = -ENOENT;
-	else if (obj->state != BUILDING && (file->f_mode & FMODE_WRITE))
+	else if (!cache_writable(obj) && (file->f_mode & FMODE_WRITE))
 		ret = -EPERM;
 	else {
 		/*
 		 * Lookup can pin the old version before rename removes its
 		 * name. That open is still a hit, but it has no LRU entry.
 		 */
-		if (obj->state != BUILDING && !obj->creator)
+		if (!cache_writable(obj) && !obj->creator)
 			c->stats.hits++;
 		if (obj->state == PUBLISHED) {
 			obj->referenced = true;
 			if (!obj->opens)
 				cache_activate(c, obj);
 		}
-		if (c->suffix[0])
+		if (cache_staging(c))
 			file->f_mode |= FMODE_CAN_ODIRECT;
 		obj->opens++;
 	}
@@ -153,6 +164,11 @@ static int cache_charge(struct inode *inode, loff_t length)
  */
 static void cache_record_error(struct object *obj, int err)
 {
+	/* A control file has no publication step. A failed heartbeat write
+	 * must not permanently poison the shared lock inode.
+	 */
+	if (READ_ONCE(obj->state) == CONTROL)
+		return;
 	if (err == -ENOMEM || err == -ENOSPC || err == -EIO)
 		atomic_cmpxchg(&obj->build_error, 0, err);
 }
@@ -194,7 +210,7 @@ static ssize_t cache_write(struct kiocb *iocb, struct iov_iter *from)
 	ssize_t ret = -EPERM;
 
 	inode_lock(inode);
-	if (obj->state != BUILDING)
+	if (!cache_writable(obj))
 		goto out;
 	ret = atomic_read(&obj->build_error);
 	if (ret)
@@ -233,12 +249,13 @@ static int cache_setattr(struct mnt_idmap *idmap, struct dentry *d,
 	struct object *obj = inode->i_private;
 	int ret;
 
-	if (obj->state != BUILDING) {
+	if (!cache_writable(obj)) {
 		struct cache *c = inode->i_sb->s_fs_info;
-		unsigned int times = ATTR_ATIME | ATTR_MTIME | ATTR_CTIME | ATTR_TOUCH;
+		unsigned int times = ATTR_ATIME | ATTR_MTIME | ATTR_CTIME | ATTR_TOUCH |
+				     ATTR_ATIME_SET | ATTR_MTIME_SET | ATTR_TIMES_SET;
 
 		/* Some cache clients touch a hit to record recency. */
-		if (obj->state == PUBLISHED && c->suffix[0] &&
+		if (obj->state == PUBLISHED && cache_staging(c) &&
 		    !(attr->ia_valid & ~times))
 			return simple_setattr(idmap, d, attr);
 		return -EPERM;
@@ -529,6 +546,21 @@ static int cache_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 	return finish_open_simple(file, 0);
 }
 
+static bool cache_ends_with(const struct qstr *name, const char *suffix)
+{
+	size_t len = strlen(suffix);
+
+	return name->len >= len && !memcmp(name->name + name->len - len, suffix, len);
+}
+
+/* These are coordination files, never cache entries or publication targets. */
+static bool cache_control(const struct cache *c, const struct qstr *name)
+{
+	return c->lockfiles && (cache_ends_with(name, ".lock") ||
+				cache_ends_with(name, ".alive") ||
+				!strcmp(name->name, "CACHEDIR.TAG"));
+}
+
 static bool cache_temporary(struct cache *c, const char *name, size_t len)
 {
 	size_t i, n = strlen(c->suffix);
@@ -675,7 +707,8 @@ static int cache_link(struct dentry *src, struct inode *dir, struct dentry *dst)
 	/* Only unnamed builders can publish via linkat. */
 	if (inode->i_nlink)
 		return -EMLINK;
-	if (cache_temporary(c, dst->d_name.name, dst->d_name.len))
+	if (cache_control(c, &dst->d_name) ||
+	    cache_temporary(c, dst->d_name.name, dst->d_name.len))
 		return -EPERM;
 	ret = cache_seal(inode);
 	if (ret)
@@ -714,9 +747,12 @@ static void cache_forget(struct cache *c, struct object *obj)
 static int cache_unlink(struct inode *dir, struct dentry *d)
 {
 	struct cache *c = dir->i_sb->s_fs_info;
+	struct object *obj = d_inode(d)->i_private;
 
+	/* Unlinked control files remain usable through existing descriptors. */
 	spin_lock(&c->lock);
-	cache_forget(c, d_inode(d)->i_private);
+	if (obj->state != CONTROL)
+		cache_forget(c, obj);
 	spin_unlock(&c->lock);
 	return simple_unlink(dir, d);
 }
@@ -964,31 +1000,78 @@ static void cache_reap(struct cache *c, struct inode *dir, unsigned long limit)
 	}
 }
 
+static void cache_attach(struct inode *dir, struct dentry *d, struct inode *inode,
+			 bool control)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+	struct object *obj = inode->i_private;
+
+	dget(d);
+	if (control) {
+		/* A closed lock name must not disappear between lock attempts. */
+		obj->state = CONTROL;
+		spin_lock(&c->lock);
+		c->stats.control_files++;
+		spin_unlock(&c->lock);
+	} else {
+		obj->creator = get_pid(task_tgid(current));
+		obj->name = d;
+		spin_lock(&c->lock);
+		list_add_tail(&obj->idle, &c->staging);
+		list_lru_add_obj(&c->pressure, &obj->pressure);
+		c->staged++;
+		spin_unlock(&c->lock);
+	}
+	d_instantiate(d, inode);
+	if (d_unhashed(d))
+		d_rehash(d);
+	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+}
+
+/* Some clients acquire locks by creating a symlink with an owner token. */
+static int cache_symlink(struct mnt_idmap *idmap, struct inode *dir,
+			 struct dentry *d, const char *token)
+{
+	struct cache *c = dir->i_sb->s_fs_info;
+	struct inode *inode;
+	int ret;
+
+	if (!c->lockfiles || !cache_ends_with(&d->d_name, ".lock") ||
+	    strchr(token, '/') || !strcmp(token, ".") || !strcmp(token, "..") ||
+	    strlen(token) > NAME_MAX)
+		return -EPERM;
+	inode = cache_new_inode(idmap, dir, S_IFLNK | 0777, true);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	inode->i_op = &page_symlink_inode_operations;
+	inode->i_fop = NULL;
+	inode_nohighmem(inode);
+	ret = c->max_pages ? cache_reserve(c, inode->i_private, 1, dir) : 0;
+	if (!ret)
+		ret = page_symlink(inode, token, strlen(token) + 1);
+	if (ret) {
+		iput(inode);
+		return ret;
+	}
+	cache_attach(dir, d, inode, true);
+	return 0;
+}
+
 static int cache_create(struct mnt_idmap *idmap, struct inode *dir,
 			struct dentry *d, umode_t mode, bool excl)
 {
 	struct cache *c = dir->i_sb->s_fs_info;
+	bool control = cache_control(c, &d->d_name);
 	struct inode *inode;
-	struct object *obj;
 
-	if (!cache_temporary(c, d->d_name.name, d->d_name.len))
+	if (!control && !c->stage_rename &&
+	    !cache_temporary(c, d->d_name.name, d->d_name.len))
 		return -EACCES;
 	cache_reap(c, dir, 8);
 	inode = cache_new_inode(idmap, dir, mode, true);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
-	obj = inode->i_private;
-	obj->creator = get_pid(task_tgid(current));
-	obj->name = dget(d);
-	spin_lock(&c->lock);
-	list_add_tail(&obj->idle, &c->staging);
-	list_lru_add_obj(&c->pressure, &obj->pressure);
-	c->staged++;
-	spin_unlock(&c->lock);
-	d_instantiate(d, inode);
-	if (d_unhashed(d))
-		d_rehash(d);
-	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+	cache_attach(dir, d, inode, control);
 	return 0;
 }
 
@@ -1010,14 +1093,24 @@ static int cache_rename(struct mnt_idmap *idmap, struct inode *dir,
 	 */
 	if (d_is_dir(src))
 		return simple_rename(idmap, dir, src, new_dir, dst, flags);
-	/*
-	 * Default mounts only have sealed names from linkat. A staging
-	 * mount still requires the creator to rename a private stage.
-	 */
+	/* Never overwrite a lock or another writer's uncommitted stage. */
+	if (obj->state == CONTROL || cache_control(c, &dst->d_name) ||
+	    cache_temporary(c, dst->d_name.name, dst->d_name.len))
+		return -EPERM;
+	if (victim) {
+		struct object *old = victim->i_private;
+
+		if (old->state != PUBLISHED)
+			return -EBUSY;
+	}
 	creator = obj->creator;
-	if (c->suffix[0]) {
-		if (creator != task_tgid(current) ||
-		    cache_temporary(c, dst->d_name.name, dst->d_name.len))
+	/* Suffix mode only permits a stage as source. General rename
+	 * mode also permits moving an already sealed file.
+	 */
+	if (c->suffix[0] && !creator)
+		return -EPERM;
+	if (creator) {
+		if (creator != task_tgid(current))
 			return -EPERM;
 		ret = cache_seal(inode);
 		if (ret)
@@ -1054,6 +1147,7 @@ struct cache_iterator {
 	struct dir_context ctx;
 	struct dir_context *out;
 	struct cache *cache;
+	struct dentry *parent;
 };
 
 static bool cache_emit(struct dir_context *ctx, const char *name, int len,
@@ -1061,8 +1155,25 @@ static bool cache_emit(struct dir_context *ctx, const char *name, int len,
 {
 	struct cache_iterator *it = container_of(ctx, struct cache_iterator, ctx);
 
-	if (type == DT_REG && cache_temporary(it->cache, name, len))
+	if (type == DT_REG && it->cache->stage_rename && READ_ONCE(it->cache->staged)) {
+		/* dcache_readdir holds the directory lock shared. The name
+		 * and its publication state remain stable until we return.
+		 */
+		struct qstr q = QSTR_INIT(name, len);
+		struct dentry *d = d_hash_and_lookup(it->parent, &q);
+		struct object *obj;
+		bool hidden;
+
+		if (IS_ERR_OR_NULL(d))
+			return true;
+		obj = d_is_positive(d) ? d_inode(d)->i_private : NULL;
+		hidden = !obj || obj->state == BUILDING;
+		dput(d);
+		if (hidden)
+			return true;
+	} else if (type == DT_REG && cache_temporary(it->cache, name, len)) {
 		return true;
+	}
 	it->out->pos = pos;
 	return it->out->actor(it->out, name, len, pos, ino, type);
 }
@@ -1073,6 +1184,7 @@ static int cache_iterate(struct file *file, struct dir_context *ctx)
 		.ctx = { .actor = cache_emit, .pos = ctx->pos },
 		.out = ctx,
 		.cache = file_inode(file)->i_sb->s_fs_info,
+		.parent = file->f_path.dentry,
 	};
 	int ret = dcache_readdir(file, &it.ctx);
 
@@ -1166,6 +1278,7 @@ static const struct inode_operations staging_dir_iops = {
 	.rmdir = cache_rmdir,
 	.tmpfile = cache_tmpfile,
 	.create = cache_create,
+	.symlink = cache_symlink,
 	.rename = cache_rename,
 	.unlink = cache_unlink,
 	.link = cache_link,
@@ -1179,8 +1292,8 @@ static void cache_init_dir(struct mnt_idmap *idmap, struct inode *dir,
 	dir->i_ino = get_next_ino();
 	inode_init_owner(idmap, dir, parent, S_IFDIR | mode);
 	simple_inode_init_ts(dir);
-	dir->i_op = c->suffix[0] ? &staging_dir_iops : &dir_iops;
-	dir->i_fop = c->suffix[0] ? &cache_dir_fops : &simple_dir_operations;
+	dir->i_op = cache_staging(c) ? &staging_dir_iops : &dir_iops;
+	dir->i_fop = cache_staging(c) ? &cache_dir_fops : &simple_dir_operations;
 	inc_nlink(dir);
 }
 
@@ -1410,8 +1523,10 @@ static void cache_evict_inode(struct inode *inode)
 		c->dirs--;
 		spin_unlock(&c->lock);
 	}
-	if (obj && (c->max_files || c->max_pages)) {
+	if (obj && (c->max_files || c->max_pages || obj->state == CONTROL)) {
 		spin_lock(&c->lock);
+		if (obj->state == CONTROL)
+			c->stats.control_files--;
 		c->used_pages -= obj->pages;
 		if (c->max_files)
 			c->used_files--;
@@ -1451,7 +1566,8 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 	seq_printf(seq, " dirs=%llu quota_evictions=%llu quota_failures=%llu reaped=%llu"
 		   " oom_evictions=%llu second_chances=%llu", dirs, st.quota_evictions,
 		   st.quota_failures, st.reaped, st.oom_evictions, st.second_chances);
-	seq_printf(seq, " replacements=%llu", st.replacements);
+	seq_printf(seq, " replacements=%llu control_files=%llu",
+		   st.replacements, st.control_files);
 	return 0;
 }
 
@@ -1476,10 +1592,18 @@ static int cache_options(struct cache *c, char *options)
 	while ((option = strsep(&options, ","))) {
 		u64 value;
 
-		if (!strncmp(option, "staging_suffix=", 15)) {
+		if (!strcmp(option, "staging=rename")) {
+			if (cache_staging(c))
+				return -EINVAL;
+			c->stage_rename = true;
+		} else if (!strcmp(option, "lockfiles")) {
+			if (c->lockfiles)
+				return -EINVAL;
+			c->lockfiles = true;
+		} else if (!strncmp(option, "staging_suffix=", 15)) {
 			const char *suffix = option + 15;
 
-			if (c->suffix[0] || !*suffix || strchr(suffix, '/') ||
+			if (cache_staging(c) || !*suffix || strchr(suffix, '/') ||
 			    strscpy(c->suffix, suffix, sizeof(c->suffix)) < 0)
 				return -EINVAL;
 		} else if (!strncmp(option, "size=", 5)) {
@@ -1537,11 +1661,15 @@ static int cache_show_options(struct seq_file *seq, struct dentry *root)
 		seq_printf(seq, ",max_dirs=%llu", c->max_dirs);
 	if (c->suffix[0])
 		seq_show_option(seq, "staging_suffix", c->suffix);
+	if (c->stage_rename)
+		seq_puts(seq, ",staging=rename");
+	if (c->lockfiles)
+		seq_puts(seq, ",lockfiles");
 	return 0;
 }
 
 /*
- * Limits and the staging suffix are fixed for the life of the mount.
+ * Limits and publication options are fixed for the life of the mount.
  * Without this hook, the legacy mount API silently ignores new values.
  * The legacy adapter prepends the show_options string, so one option can
  * appear twice. Check each option on its own against the current value.
@@ -1565,6 +1693,8 @@ static int cache_remount(struct super_block *sb, int *flags, char *data)
 		    (want->max_pages && want->max_pages != c->max_pages) ||
 		    (want->max_files && want->max_files != c->max_files) ||
 		    (want->max_dirs && want->max_dirs != c->max_dirs) ||
+		    (want->stage_rename && !c->stage_rename) ||
+		    (want->lockfiles && !c->lockfiles) ||
 		    (want->suffix[0] && strcmp(want->suffix, c->suffix)))
 			ret = -EINVAL;
 	}
@@ -1590,7 +1720,7 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	if (!c)
 		return -ENOMEM;
 	sb->s_fs_info = c;
-	if (cache_options(c, data))
+	if (cache_options(c, data) || (c->lockfiles && !c->stage_rename))
 		return -EINVAL;
 	sb->s_magic = 0x45564943;
 	sb->s_op = &cache_ops;
@@ -1606,7 +1736,7 @@ static int cache_fill(struct super_block *sb, void *data, int silent)
 	mutex_init(&c->reclaim_lock);
 	INIT_LIST_HEAD(&c->lru);
 	INIT_LIST_HEAD(&c->staging);
-	if (c->suffix[0])
+	if (cache_staging(c))
 		sb->s_xattr = cache_xattrs;
 
 	dir = new_inode(sb);

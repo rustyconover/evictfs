@@ -18,12 +18,12 @@ mount_cache() {
 start=$(date "+%F %T")
 insmod ./evictfs.ko
 loaded=1
-tree_limit=
+tree_options=staging_suffix=.tmp
 if [[ $mode == soak ]]; then
     mount -t evictfs -o nodev,nosuid,noexec,staging_suffix=.tmp,size=128M,max_files=256,max_dirs=8 none "$dir"
 elif [[ $mode == saturation ]]; then
     mode=stress
-    tree_limit=,max_files=12
+    tree_options=staging=rename,lockfiles,max_files=12
     mount -t evictfs -o nodev,nosuid,noexec,size=256K none "$dir"
 else
     mount_cache "$dir"
@@ -97,7 +97,7 @@ PY
         mount_cache "$aux"
     done
     umount "$aux"
-    mount -t evictfs -o nodev,nosuid,noexec,staging_suffix=.tmp,max_dirs=16"$tree_limit" none "$aux"
+    mount -t evictfs -o nodev,nosuid,noexec,max_dirs=16,"$tree_options" none "$aux"
     python3 -u tests/tree_stress.py "$aux" "${2:-30}" &
     tree_worker=$!
     rc=0
@@ -110,7 +110,9 @@ else
     if [[ $mode == pressure ]]; then export PRESSURE=1; fi
     python3 -u tests/cache.py "$dir"
     python3 -u tests/writes.py "$dir"
-    for opt in size=0 size=1 size=18446744073709551615G max_files=0 max_dirs=0 max_dirs=1,max_dirs=2 size=4M,size=8M staging_suffix= staging_suffix=/tmp staging_suffix=.a,staging_suffix=.b; do
+    for opt in size=0 size=1 size=18446744073709551615G max_files=0 max_dirs=0 max_dirs=1,max_dirs=2 size=4M,size=8M staging_suffix= staging_suffix=/tmp staging_suffix=.a,staging_suffix=.b \
+        lockfiles staging=bad staging=rename,staging=bad \
+        staging_suffix=.tmp,staging=rename staging=rename,staging_suffix=.tmp; do
         if mount -t evictfs -o "$opt" none "$aux" 2>/dev/null; then
             echo "invalid mount option accepted: $opt" >&2
             exit 1
@@ -129,6 +131,12 @@ else
     python3 -u tests/staging.py "$aux"
     python3 -u tests/capacity.py "$aux" staging
     python3 -u tests/replace.py "$aux" staging
+    umount "$aux"
+    mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8,staging=rename,lockfiles" none "$aux"
+    grep -q " $aux evictfs .*,staging=rename,lockfiles" /proc/mounts
+    mount -o remount,staging=rename,lockfiles "$aux"
+    python3 -u tests/rename.py "$aux"
+    python3 -u tests/replace.py "$aux" rename
     umount "$aux"
     if [[ $mode == pressure ]]; then
         mount -t evictfs -o nodev,nosuid,noexec,size=24M,max_files=32 none "$aux"
@@ -155,7 +163,7 @@ else
     # Options are visible and fixed for the life of the mount.
     mount -t evictfs -o nodev,nosuid,noexec,size=8M,max_files=16,max_dirs=4,staging_suffix=.tmp none "$aux"
     grep -q " $aux evictfs .*,size=8192k,max_files=16,max_dirs=4,staging_suffix=.tmp" /proc/mounts
-    for opt in size=16M max_files=32 max_dirs=8 staging_suffix=.part; do
+    for opt in size=16M max_files=32 max_dirs=8 staging_suffix=.part staging=rename lockfiles; do
         if mount -o "remount,$opt" "$aux" 2>/dev/null; then
             echo "remount accepted a changed option: $opt" >&2
             exit 1

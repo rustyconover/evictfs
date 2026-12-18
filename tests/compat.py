@@ -4,6 +4,7 @@ from contextlib import chdir, contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -21,9 +22,9 @@ def sudo(*args):
 
 
 @contextmanager
-def cache(suffix):
+def cache(mode):
     with tempfile.TemporaryDirectory() as root:
-        options = f"nodev,nosuid,noexec,size=8M,max_files=128,max_dirs=512,staging_suffix={suffix}"
+        options = f"nodev,nosuid,noexec,size=8M,max_files=128,max_dirs=512,{mode}"
         sudo("mount", "-t", "evictfs", "-o", options, "none", root)
         try:
             sudo("chown", str(os.getuid()), root)
@@ -51,7 +52,7 @@ def full():
     fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600)
     try:
         fs = os.statvfs(".")
-        os.ftruncate(fd, fs.f_blocks * fs.f_frsize)
+        os.ftruncate(fd, fs.f_bavail * fs.f_frsize)
         assert os.statvfs(".").f_bfree == 0
         before = stats()["quota_failures"]
         yield
@@ -197,12 +198,14 @@ def apache(server, root):
             proc.wait(timeout=10)
 
 
-def ccache(root):
+def ccache(root, local=False):
     with tempfile.TemporaryDirectory() as work:
-        # Keep mutable stats and lock files off evictfs. Only the compiler
-        # cache entries live on the mount. Bypass ccache's local storage.
-        env = dict(os.environ, CCACHE_DIR=f"{work}/control", CCACHE_REMOTE_ONLY="1",
-                   CCACHE_REMOTE_STORAGE=root.as_uri())
+        if local:
+            # Compiler scratch files are mutable and never published.
+            env = dict(os.environ, CCACHE_DIR=str(root), CCACHE_TEMPDIR=f"{work}/scratch")
+        else:
+            env = dict(os.environ, CCACHE_DIR=f"{work}/control", CCACHE_REMOTE_ONLY="1",
+                       CCACHE_REMOTE_STORAGE=root.as_uri())
 
         def compile_unit(i, exercise_eviction=False):
             src, obj = f"u{i}.c", f"u{i}.o"
@@ -223,22 +226,70 @@ def ccache(root):
                 hits = stats()["hits"]
                 for result in ("miss", "hit"):
                     compile_once()
-                    assert f"Result: remote_storage_{result}" in log.read_text(), log.read_text()
+                    report = log.read_text()
+                    assert "Permission denied" not in report, report
+                    assert "Operation not permitted" not in report, report
+                    if local:
+                        expected_result = "cache_miss" if result == "miss" else "direct_cache_hit"
+                    else:
+                        expected_result = f"remote_storage_{result}"
+                    assert f"Result: {expected_result}" in report, report
                 assert stats()["hits"] > hits, stats()
 
             cycle()
             if exercise_eviction:
-                assert stats()["files"] == 2, stats()
+                assert stats()["files"] >= 2, stats()
                 reclaim()
                 cycle()
-                with full():
-                    compile_once()
+                if not local:
+                    with full():
+                        compile_once()
 
         compile_unit(42, exercise_eviction=True)
-        print("PASS ccache file backend refill, identical objects and full cache bypass")
+        if local:
+            print("PASS ccache local refill, identical objects and lock creation")
+        else:
+            print("PASS ccache file backend refill, identical objects and full cache bypass")
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(compile_unit, range(16)))
         print("PASS ccache 16 distinct builds across 4 workers, all repeat builds hit")
+
+
+def sccache(root):
+    with tempfile.TemporaryDirectory() as work:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        env = dict(os.environ, SCCACHE_DIR=str(root), SCCACHE_SERVER_PORT=str(port))
+
+        def run(*args):
+            return subprocess.check_output(["sccache", *args], cwd=work, env=env, timeout=30)
+
+        Path(work, "unit.c").write_text("int value(void) { return 42; }\n")
+        subprocess.run(["gcc", "-c", "unit.c", "-o", "ref.o"], cwd=work, check=True)
+        expected = Path(work, "ref.o").read_bytes()
+        output = Path(work, "unit.o")
+        run("--start-server")
+        try:
+            for i in range(4):
+                if i == 2:
+                    reclaim()
+                run("gcc", "-c", "unit.c", "-o", "unit.o")
+                assert output.read_bytes() == expected
+                output.unlink()
+                # sccache can return before the asynchronous write completes.
+                deadline = time.monotonic() + 5
+                while True:
+                    report = json.loads(run("--show-stats", "--stats-format", "json"))["stats"]
+                    assert report["cache_write_errors"] == 0, report
+                    if report["cache_writes"] == i // 2 + 1:
+                        break
+                    assert time.monotonic() < deadline, report
+                    time.sleep(0.02)
+                assert sum(report["cache_hits"]["counts"].values()) == (i + 1) // 2, report
+        finally:
+            run("--stop-server")
+        print("PASS sccache miss, hit, eviction, miss, hit and identical objects")
 
 
 if __name__ == "__main__":
@@ -248,14 +299,18 @@ if __name__ == "__main__":
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                for client, suffix in [(pip, ".tmp"), (apache, "aptmp??????")]:
+                for client in (pip, apache):
                     print("Testing", client.__name__)
-                    with cache(suffix) as root:
+                    with cache("staging=rename") as root:
                         client(server, root)
             finally:
                 server.shutdown()
                 thread.join()
-        with cache(".tmp") as root:
+        with cache("staging=rename,lockfiles") as root:
             ccache(root)
+        with cache("staging=rename,lockfiles") as root:
+            ccache(root, local=True)
+        with cache("staging=rename") as root:
+            sccache(root)
     finally:
         sudo("rmmod", "evictfs")

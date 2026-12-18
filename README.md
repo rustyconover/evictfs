@@ -37,9 +37,10 @@ without waiting for missing pages to come back from disk.
 ![A writer publishes a file. Open handles and mappings pin it. After the last release it can be reopened or evicted.](docs/images/lifetime.svg)
 
 **Publication.** Write an unnamed file with `O_TMPFILE` and publish it with
-`linkat()`. For applications that rename temporary files, set `staging_suffix`.
-Readers see the name only after publication. Both methods publish the
-complete file atomically and make its contents immutable.
+`linkat()`. For clients that write temporary files and rename them, use
+`staging=rename`. The client can choose any temporary name. Publication
+makes the complete file visible and its contents immutable. Clients such
+as ccache can opt into [lock files](WRITES.md#lock-files).
 
 **[Refreshing a key](WRITES.md#replacing-a-cache-entry).** Rename a new
 version over the old one without unlinking it first. Existing readers keep
@@ -88,7 +89,7 @@ without putting the VM under memory pressure.
 make -C "/lib/modules/$(uname -r)/build" M="$PWD" modules
 sudo insmod ./evictfs.ko
 cache=$(mktemp -d)
-sudo mount -t evictfs -o nodev,nosuid,noexec,size=16M,max_files=2,max_dirs=8,staging_suffix=.tmp none "$cache"
+sudo mount -t evictfs -o nodev,nosuid,noexec,size=16M,max_files=2,max_dirs=8,staging=rename none "$cache"
 sudo chown "$(id -u)" "$cache"
 
 python3 - "$cache" <<'PY'

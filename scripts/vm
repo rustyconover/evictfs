@@ -80,10 +80,11 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|
     elif [[ $1 == compat ]]; then
         guest bash -ec '
             cd "$HOME/evictfs"
-            if ! python3 -m pip --version || ! command -v ccache || [[ ! -x /usr/sbin/apache2 ]]; then
+            if ! python3 -m pip --version || ! command -v ccache ||
+               ! command -v sccache || [[ ! -x /usr/sbin/apache2 ]]; then
                 sudo apt-get update
                 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                    python3-pip ccache apache2-bin
+                    python3-pip ccache sccache apache2-bin
             fi
             python3 -u tests/compat.py
         '

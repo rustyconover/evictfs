@@ -2,16 +2,42 @@
 
 ## Existing applications that publish with rename
 
-Use a separate mount for each cache. With `staging_suffix` enabled,
-evictfs accepts named temporary files matching the suffix. A question
-mark matches one byte. Other characters are literal. The default mount
-still uses unnamed files. Both modes keep one copy of the data in the
-page cache.
+Use `staging=rename` for clients that write a new file and rename it to
+its final name. The temporary name can have any format. The creating
+process publishes the file by renaming it to a different name. A plain
+close leaves the file private. A subsequent rename of an already published
+file moves it without reopening it for writes.
+
+For stricter naming rules, use `staging_suffix` instead. A question mark
+matches one byte and other characters are literal. Only matching names
+can be created, and only a private stage can be renamed. The two options
+are mutually exclusive. Without either, use `O_TMPFILE` and `linkat()`.
 
 These examples assume an existing mountpoint, the module already loaded
 and a trusted cache worker with write access to the mounted directory.
 The root of each new mount starts with mode 0700. Set its owner to the
 account running the client after mounting.
+
+### Lock files
+
+For clients that coordinate writers with lock files, add `lockfiles` to
+`staging=rename`. For example, to use ccache's local backend, keep compiler
+scratch files on a regular filesystem and point `CCACHE_DIR` at evictfs.
+
+```sh
+mount -t evictfs -o nodev,nosuid,noexec,size=256M,max_files=4096,max_dirs=1024,staging=rename,lockfiles none /mnt/build-cache
+export CCACHE_DIR=/mnt/build-cache
+export CCACHE_TEMPDIR="$(mktemp -d)"
+```
+
+Names ending in `.lock` or `.alive` and the exact name `CACHEDIR.TAG` are
+reserved in every directory. These control files are visible immediately,
+mutable, and excluded from eviction. Applications can use `flock()` or claim
+a `.lock` name by creating a symlink with a single owner token as its target.
+No other symlinks are supported. Control files cannot be renamed or used as
+publication targets. They count against the page and file limits. The client
+must remove stale locks after a crash. Only use this mode with trusted
+workers that agree on the locking protocol.
 
 ### DuckDB cache_httpfs
 
@@ -64,7 +90,7 @@ version. Quote it to prevent shell expansion.
   `linkat()`. The rename seals the contents. A replacement leaves existing
   readers on the original version. Both versions count against quota
   until the old references drain.
-- Staging mounts allow `unlink()`, timestamp touches on hits and
+- Both staging modes allow `unlink()`, explicit atime and mtime updates and
   `O_DIRECT` access to the same RAM pages. There is no underlying
   device. Extended attributes are limited to 16 KiB per file including
   bookkeeping, outside the logical data quota, and freeze at publication.
@@ -126,10 +152,10 @@ the rename can get either complete version. The last successful rename wins.
   descriptor open to prevent eviction until you rename it over the key.
   If the rename fails, retry while the descriptor is open or close it and
   let eviction remove the intermediate file.
-- **Staging mount.** Create a unique name matching `staging_suffix`, write
-  and validate the data, then rename it over the key. The intermediate name
-  stays hidden from listings. Only the creator may publish it. Unlink the
-  stage if abandoning the refresh.
+- **Staging mount.** Create a unique temporary name, write and validate the
+  data, then rename it over the key. Match the suffix if configured. The
+  intermediate name stays hidden from listings. Only the creator may publish
+  it. Unlink the stage if abandoning the refresh.
 
 Neither path needs to unlink the current key. A failed rename leaves the
 destination unchanged. Idle files remain eligible for independent eviction,

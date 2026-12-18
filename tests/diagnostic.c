@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // PID 1 of a diskless QEMU guest. Also usable on a dedicated test VM.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -443,6 +444,38 @@ static void quota_reclaim(void)
 	puts("PASS quota eviction during named and unnamed create, truncate and write");
 }
 
+static void coordination_files(void)
+{
+	const char *lock = "/cache/job.lock";
+	const char *stage = "/cache/download";
+	const struct timespec times[] = { { 1000, 1 }, { 2000, 2 } };
+	struct dirent *entry;
+	char token[16];
+	DIR *dir;
+	int fd;
+
+	CHECK(!mount("none", "/cache", "evictfs", MS_NOSUID | MS_NODEV,
+		     "size=16K,max_files=4,staging=rename,lockfiles"));
+	CHECK(!symlink("worker", lock));
+	fd = open(stage, O_CREAT | O_EXCL | O_RDWR, 0600);
+	CHECK(fd >= 0 && write(fd, "x", 1) == 1 && !close(fd));
+	dir = opendir("/cache");
+	CHECK(dir);
+	while ((entry = readdir(dir)))
+		CHECK(strcmp(entry->d_name, "download"));
+	CHECK(!closedir(dir));
+	CHECK(!rename(stage, "/cache/key"));
+	CHECK(!utimensat(AT_FDCWD, "/cache/key", times, 0));
+	reclaim();
+	CHECK(readlink(lock, token, sizeof(token)) == 6 && !memcmp(token, "worker", 6));
+	CHECK(!unlink(lock));
+	fd = open(lock, O_CREAT | O_RDWR, 0600);
+	CHECK(fd >= 0 && !close(fd));
+	/* Leave the new lock on the mount to exercise teardown. */
+	CHECK(!umount("/cache"));
+	puts("PASS rename staging, explicit timestamps and lock lifetime");
+}
+
 static void exercise(void)
 {
 	pid_t pid;
@@ -506,6 +539,7 @@ int main(void)
 		CHECK(!syscall(SYS_finit_module, fd, "", 0));
 		close(fd);
 		quota_reclaim();
+		coordination_files();
 		exercise();
 		CHECK(!syscall(SYS_delete_module, "evictfs", O_NONBLOCK));
 	}

@@ -15,7 +15,7 @@ make build     # build evictfs.ko in the guest
 make test      # build, load, mount, exercise, unmount and unload
 make pressure  # guest-wide pressure and isolated cgroup v2 tests
 make apps      # run stock DuckDB cache_httpfs and NGINX in the guest
-make compat    # exercise pip, Apache mod_cache_disk and ccache in the guest
+make compat    # exercise pip, Apache mod_cache_disk, ccache and sccache
 make stress    # 30 seconds by default, or STRESS_SECONDS=300 make stress
 make saturation # concurrent stress at the page and file limits
 make benchmark # run paired tmpfs comparisons and the shared-pressure test
@@ -49,10 +49,13 @@ publication against writable mappings and pwrite. For two fully faulted
 in `/proc/self/smaps`. This checks sharing between mappings. It cannot rule
 out unrelated kernel allocations.
 
-[Replacement tests](../tests/replace.py) exercise both mount types. Four
+[Replacement tests](../tests/replace.py) exercise all three publication modes. Four
 mappings keep four versions of one key alive on a four-page mount. A fifth
 fill fails, then succeeds after a mapping closes. A separate loop checks
 that readers see complete versions across 200 replacements.
+[Rename and lock tests](../tests/rename.py) check that staging files stay
+hidden, a second opener cannot acquire a held lock and reclaim leaves
+lock names intact even when the mount runs out of space.
 
 The stress workload runs two publishers and four readers over the same 32
 names. Half the keys allow continuous replacement, while the others use
@@ -63,7 +66,8 @@ userspace operation counts must match filesystem statistics.
 A second mount cycles independently, then races cross-directory publication
 and reads against moving a subtree, removing empty directories and reclaim.
 The suite finishes with repeated module reloads. `make saturation` runs the
-same jobs with a 256 KiB flat cache and a 12-file staging cache. It checks
+same jobs with a 256 KiB flat cache and a 12-file staging cache mounted
+with `staging=rename,lockfiles`. It checks
 that quota evictions occur, sampled usage stays in bounds, all quota
 returns at teardown and rejected requests match the counters. Both stress targets accept
 `STRESS_SECONDS`.
@@ -78,7 +82,9 @@ A separate test tries to write an object larger than the hard limit.
 mapping and reads its sibling's files. The test fails on any memory.max,
 OOM or quota event, checks every publication against evictions, and
 verifies all reservations return after the cgroups are removed.
-The NGINX test cycles distinct responses through a 4 MiB mount in flat and
+
+`make apps` runs DuckDB and NGINX with both `staging_suffix` and
+`staging=rename`. The NGINX test cycles distinct responses through a 4 MiB mount in flat and
 hashed layouts and checks the bytes and origin request count. It also uses
 `proxy_cache_bypass` to refresh a single URL eight times while a reader
 keeps the first version open. Each refresh must produce a hit for the
@@ -93,42 +99,36 @@ The guest retains build artifacts and the log in `~/evictfs-debug/console.log`.
 
 ## Application compatibility
 
-`make compat` runs [three client tests](../tests/compat.py) on fresh 8 MiB
-mounts. It installs Debian's `python3-pip`, `apache2-bin` and `ccache` in the
-guest if missing. Apache runs as the guest user, listens on loopback and
-exits after the test. All test data comes from local fixtures.
+`make compat` runs [four client tests](../tests/compat.py) on fresh 8 MiB
+mounts with `staging=rename`. Both ccache configurations also enable
+[lock files](../WRITES.md#lock-files). The guest installs Debian's
+`python3-pip`, `apache2-bin`, `ccache` and `sccache` if missing. The tests
+use local fixtures and loopback servers.
 
-Three consecutive runs passed on Debian ARM64, Linux 6.12.122, at module
-revision `5d366f3`.
+We tested on Debian ARM64 with Linux 6.12.122.
 
-| Client | `staging_suffix` | Observed behavior |
-|---|---|---|
-| pip 25.1.1 HTTP cache | `.tmp` | Downloaded an identical wheel after losing either metadata or body. |
-| Apache 2.4.72 `mod_cache_disk` | `aptmp??????` | Refilled either missing file and served the correct response. Logged AH00708 for a missing body and AH00731 on a full mount. |
-| ccache 4.11.2 file storage | `.tmp` | Four workers compiled 16 distinct sources. All repeat builds hit and matched uncached GCC output. |
+| Client | Observed behavior |
+|---|---|
+| pip 25.1.1 HTTP cache | Downloaded an identical wheel after losing either metadata or body. |
+| Apache 2.4.72 `mod_cache_disk` | Refilled either missing file and served the correct response. Logged AH00708 for a missing body and AH00731 on a full mount. |
+| ccache 4.11.2 file and local storage | Four workers compiled 16 distinct sources per backend. All repeat builds hit. Objects matched uncached GCC output. |
+| sccache 0.10.0 | The second compile hit. After forced eviction the third missed and the fourth hit. All four objects matched uncached GCC output. |
 
 For pip and Apache, the test keeps one file open during reclaim to evict
-its partner, then reverses the roles and finally evicts both. Including
-the cold and warm requests, each client made four origin GETs for eight
-requests. A separate test reserves the entire page budget and checks that
-each client still delivers correct output and can cache again afterward.
-
-For ccache, use `CCACHE_REMOTE_ONLY=1` and
-`CCACHE_REMOTE_STORAGE=file:///mnt/cache` with `CCACHE_DIR` on a regular
-filesystem. The file backend logged a failed `CACHEDIR.TAG` creation but
-stored and reused the objects. Putting `CCACHE_DIR` itself on evictfs
-produced hits alongside lock and heartbeat errors. Avoid that configuration.
+its partner, then reverses the roles and finally evicts both. Each client
+made four origin GETs for eight requests. A separate test reserves the
+entire page budget and checks that pip, Apache and ccache's file backend
+still deliver correct output and can cache again afterward.
 
 ### Additional manual checks
 
-These were short probes on the same VM, separate from `make compat`.
+These probes used `staging=rename,lockfiles` on the same VM.
 
-| Client | Observed limit |
+| Client | Observed behavior |
 |---|---|
-| Django 4.2.30 `FileBasedCache` | With `tmp????????`, 25 updates, eviction and refill worked. `touch()` opened the published file for writing and got `EPERM`. |
-| sccache 0.10.0 | With `.sccachetmp??????`, writes succeeded but all four builds missed. Explicit timestamp updates with `utimensat()` returned `EPERM`. A regular directory gave a miss followed by a hit. |
-| Go 1.24.4 `GOCACHE` | With `.tmp`, both builds produced the expected archive but exited with status 1. Direct creation of cache entries and `trim.txt` failed. |
-| Hugging Face Hub 2.8.0 | A synthetic model downloaded from loopback into a regular directory. With `.tmp`, evictfs blocked the lock file. With `.lock` or `.incomplete`, it blocked the temporary reference file. |
+| Hugging Face Hub 2.8.0 | Four downloads of a synthetic model needed two loopback GETs, one cold and one after eviction. The client used its fallback for filesystems without general symlink support. |
+| Django 4.2.30 `FileBasedCache` | 25 updates, eviction and refill worked. `touch()` rewrites the stored expiry and got `EPERM` opening the immutable file for writing. |
+| Go 1.24.4 `GOCACHE` | Direct writes to final names never published entries. A repeat build failed to open `trim.txt` during cache cleanup. |
 
 ### Race diagnostics
 
