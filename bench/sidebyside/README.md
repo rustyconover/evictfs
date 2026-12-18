@@ -80,7 +80,10 @@ Hit rate is verified hits divided by all requests during the 150 seconds
 of pressure. Each run contributes one value to each median, regardless
 of request count.
 
-For each second, the chart takes the nearest sample from each run and
+Run `python3 bench/verify.py` from the repository root to recompute the
+medians and check the plotted lines against [occupancy.csv](occupancy.csv).
+The file contains the timestamp and cache size in MiB for each sample in
+the 12 completed runs. For each second, the chart takes the nearest sample from each run and
 plots the median across runs. It measures published logical bytes on
 evictfs and allocated filesystem blocks on tmpfs. Neither measures total
 process and kernel memory.

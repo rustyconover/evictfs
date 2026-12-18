@@ -19,7 +19,51 @@ and use a multiple of six rounds, for example
 Only use a trusted module built for the running guest kernel. The default
 run compares the current module with tmpfs.
 
-## Current measurements
+## First alpha
+
+The [source used for this run](https://github.com/rustyconover/evictfs/tree/ecf127b865955c921053c6163464508d810c3385)
+ran on Apple Silicon in a 3 GiB Debian ARM64 VM with Linux
+`6.12.122+deb13-cloud-arm64`, GCC 14.2, four vCPUs and no guest swap.
+The table reports the median paired change in open, read and close
+operations per second over six rounds. Each filesystem ran first three
+times. Positive values favor evictfs.
+
+| File size | 1 worker | 4 workers |
+|---|---:|---:|
+| 4 KiB | −4.72% | −14.45% |
+| 64 KiB | +16.08% | +22.81% |
+| 1 MiB | +28.18% | −13.91% |
+
+With four workers reading 1 MiB files, tmpfs won all six rounds. In the
+[earlier run](results/reclaim/README.md), evictfs led in this case. We
+cannot separate changes in the host workload from changes in the module
+by comparing runs taken at different times.
+
+[Raw pairs](results/alpha1/raw.csv) · [Append cases](results/alpha1/append.csv) · [All 41 cases](results/alpha1/summary.csv) · [Pressure results](results/alpha1/pressure.csv)
+
+### Reproduce the results
+
+From the repository root, `python3 bench/verify.py` (Python 3.10 or newer)
+rebuilds the summary in a temporary directory, prints both comparisons
+and checks the occupancy plot against its recorded samples. No VM is needed.
+
+To repeat the workload from this revision on Apple Silicon with Lima
+installed, use a dedicated 3 GiB guest. This writes results outside the
+checkout and leaves the historical CSVs intact.
+
+```sh
+make setup
+export BENCH_RESULTS="$(mktemp -d)"
+BENCH_ROUNDS=6 make benchmark
+make stop
+echo "$BENCH_RESULTS"
+```
+
+Open `comparison.html` in that directory to explore the new measurements.
+The [userspace comparison](sidebyside/README.md#running-the-workload)
+uses a separate 8 GiB guest and a longer workload.
+
+## Previous measurements
 
 The [resident page accounting run](results/reclaim/README.md) compares
 evictfs with `ac8eb3a` and tmpfs. It also covers open and close contention,

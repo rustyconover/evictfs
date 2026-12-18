@@ -73,7 +73,9 @@ and extracts them in a temporary directory. It never installs a kernel or
 loads the module on the build host. To test another matching pair directly,
 run `bash tests/boot-kernel.sh /path/to/kernel-build /path/to/vmlinuz`.
 
-The initial runs used Debian GCC 14 on ARM64, cross-compiling for x86-64.
+[GitHub Actions](https://github.com/rustyconover/evictfs/actions/runs/50368331229)
+also passed all four boots using native build hosts for each architecture.
+The initial local runs used Debian GCC 14 on ARM64, cross-compiling for x86-64.
 Kbuild reported a compiler mismatch with Amazon GCC 11 and skipped BTF
 generation because the RPMs omit `vmlinux`. The test kernels allowed
 unsigned modules. If an instance requires signed modules, use a module
