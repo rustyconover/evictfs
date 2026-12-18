@@ -6,7 +6,8 @@ FS is evictfs (publish with O_TMPFILE + linkat) or tmpfs (write a temporary
 name, then rename). Requests follow a Zipf distribution over KEYS objects of
 OBJ bytes. A hit opens, reads and verifies the object. A miss waits
 MISS_MS for the simulated origin, then publishes the object. Writes
-binary records (t_ms, latency_us, kind) to OUT. Kinds: 0 hit, 1 miss
+binary records (t_ms, latency_us, kind) to OUT. Buffer experiments also
+record the read portion in microseconds. Kinds: 0 hit, 1 miss
 published, 2 miss whose fill failed, 3 corrupted hit.
 """
 import array
@@ -21,7 +22,7 @@ KEYS = 32768
 OBJ = 256 * 1024
 ZIPF_S = 0.9
 MISS_MS = 2.0
-slow_ms = float(os.environ.get("SBS_SLOW_MS", "0"))
+slow_ms = float(os.environ.get("SBS_SLOW_MS") or 0)
 
 fs, cache_dir, seed, duration, out = sys.argv[1:6]
 duration = float(duration)
@@ -77,6 +78,13 @@ def publish(key, data):
         return False
 
 
+# Diagnostic control for allocations in the hit path. Use the same
+# readv syscall for both buffer modes so that the only change is reuse.
+mode = os.environ.get("SBS_BUFFER", "")
+assert mode in ("", "fresh", "reuse")
+if mode == "reuse":
+    data = bytearray(OBJ + 1)
+read_us = array.array("I")
 ts, lat, kind = array.array("I"), array.array("I"), array.array("B")
 start = time.monotonic()
 while True:
@@ -92,10 +100,18 @@ while True:
         fd = -1
     ta = tb = time.monotonic()
     if fd >= 0:
-        data = os.read(fd, OBJ + 1)
+        if mode:
+            if mode == "fresh":
+                data = bytearray(OBJ + 1)
+            n = os.readv(fd, [data])
+        else:
+            data = os.read(fd, OBJ + 1)
         tb = time.monotonic()
         os.close(fd)
-        k = 0 if data == body(key) else 3
+        if mode:
+            k = 0 if n == OBJ and data.startswith(body(key)) else 3
+        else:
+            k = 0 if data == body(key) else 3
     else:
         time.sleep(MISS_MS / 1e3)
         k = 1 if publish(key, body(key)) else 2
@@ -109,8 +125,12 @@ while True:
     ts.append(int((t0 - start) * 1e3))
     lat.append(int((t1 - t0) * 1e6))
     kind.append(k)
+    if mode:
+        read_us.append(int((tb - ta) * 1e6))
 with open(out, "wb") as f:
     f.write(len(ts).to_bytes(8, "little"))
     ts.tofile(f)
     lat.tofile(f)
     kind.tofile(f)
+    if mode:
+        read_us.tofile(f)

@@ -19,6 +19,8 @@ make compat    # exercise pip, Apache mod_cache_disk, ccache and sccache
 make stress    # 30 seconds by default, or STRESS_SECONDS=300 make stress
 make saturation # concurrent stress at the page and file limits
 make benchmark # run paired tmpfs comparisons and the shared-pressure test
+make profile   # compare ordinary and pinned opens, then trace lock contention
+make duplicate # time creation and copying of a writable version
 make diagnostic # build and boot a separate kernel with KASAN and lockdep
 make kcsan     # rebuild with KCSAN and lockdep instead of KASAN
 make x86       # cross-build and boot an x86-64 KASAN and lockdep kernel (no MEMCG)
@@ -36,8 +38,8 @@ idle 2 MiB files and grows an anonymous working set until Linux starts evicting
 objects. The exact number reclaimed varies. The sanitizer targets build their own kernels.
 Run one target at a time. The regular targets use the same module and guest.
 
-The [userspace eviction benchmark](../bench/sidebyside/README.md) needs a
-separate 8 GiB guest. The default 3 GiB VM is too small.
+The [userspace eviction benchmark](../bench/sidebyside/README.md) needs an
+8 GiB guest. The default 3 GiB VM is too small.
 
 ## Test coverage
 
@@ -71,6 +73,14 @@ with `staging=rename,lockfiles`. It checks
 that quota evictions occur, sampled usage stays in bounds, all quota
 returns at teardown and rejected requests match the counters. Both stress targets accept
 `STRESS_SECONDS`.
+
+[Accounting tests](../tests/accounting.py) check sparse files on both
+limited and unlimited mounts. They cover hole reads, last close, revival,
+attribute replacement and eviction. Under `make pressure`, a separate
+[writer](../tests/resident.py) creates sparse and dense files inside a
+temporary cgroup. After it exits the test compares idle pages with the
+cgroup's file charges, pins one reader through reclaim and verifies that
+charges fall after the final eviction.
 
 The normal suite checks that freeze returns EOPNOTSUPP and that a mapping
 survives lazy unmount and reclaim. `make pressure` also writes 257 MiB

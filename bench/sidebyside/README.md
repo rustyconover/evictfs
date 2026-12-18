@@ -94,7 +94,8 @@ The default 3 GiB Lima guest is too small. This workload deliberately
 exceeds available RAM and can trigger the guest OOM killer.
 
 Run one configuration at a time from the repository root. Use a fresh
-guest name for each repetition to keep the previous results.
+guest name for each repetition or save a copy of the output directory
+before rerunning the same configuration.
 
 ```sh
 export EVICTFS_HOST=user@kvm-host EVICTFS_VM=cache01 EVICTFS_VM_MEMORY=8
@@ -108,3 +109,21 @@ make stop
 The runner writes the summary and time series under
 `bench/results/sidebyside/<vm>/<configuration>/`. Set `SBS_QUICK=1` for a
 single shorter cycle. Keep those runs separate from the full results.
+
+
+### Latency diagnostics
+
+`summary.json` includes the verified hit count and P99, P99.9, P99.99 and
+maximum latencies for each phase. Check the count before interpreting
+P99.99. With 100,000 hits, about ten observations sit beyond it. Set
+`SBS_SLOW_MS=1` for per-request wall and thread CPU timings in the run
+log. Logging also records simulated misses and can affect throughput.
+
+To isolate the cost of allocating the read buffer, run the same workload
+twice with `SBS_BUFFER=fresh` and `SBS_BUFFER=reuse`. Both use `readv` into
+a buffer one byte larger than the object and verify exact length and
+content. The former allocates and zeroes a buffer for each hit. The latter
+reuses one per client. Compare the `read_*` fields between these two runs.
+They exclude open, close and verification. The ordinary benchmark still
+uses `read`. These controls do not eliminate allocation in the verification
+code or isolate scheduling delays on the host.

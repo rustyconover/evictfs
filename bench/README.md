@@ -6,8 +6,11 @@ For the cache hit rate and latency comparison under memory pressure, see
 Run `make benchmark` from the project root after `make setup`. Use the dedicated
 Lima guest, with no other tests running. The target replaces the files under
 [results](results/). Set `BENCH_ROUNDS` to an even number of at least two to
-change the number of pairs. To regenerate the summary and chart from an
-existing raw CSV, run `python3 bench/report.py` on the host.
+change the number of pairs. Use `BENCH_RESULTS=/tmp/evictfs-run` to save
+a run separately. To regenerate its summary and chart, pass the same
+environment variable to `python3 bench/report.py` on the host. The
+microbenchmarks include P99.9 for at least 10,000 operations and P99.99 for
+at least 100,000.
 
 To compare an earlier build, save its evictfs.ko inside the dedicated Linux
 guest before rebuilding. Pass its absolute guest path in `BENCH_BASELINE`
@@ -16,7 +19,13 @@ and use a multiple of six rounds, for example
 Only use a trusted module built for the running guest kernel. The default
 run compares the current module with tmpfs.
 
-## Recorded run
+## Current measurements
+
+The [resident page accounting run](results/reclaim/README.md) compares
+evictfs with `ac8eb3a` and tmpfs. It also covers open and close contention,
+extreme latency under memory pressure and the cost of making a writable copy.
+
+## Original recorded run
 
 The [interactive chart](results/comparison.html) and [summary](results/summary.csv)
 cover the original evictfs module, the updated module and tmpfs on the same

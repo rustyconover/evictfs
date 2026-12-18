@@ -176,9 +176,18 @@ static void measure(enum job job, unsigned count)
     }
     CHECK(!pthread_barrier_destroy(&ready));
     qsort(samples, count, sizeof(*samples), compare);
-    printf("%s,%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+    printf("%s,%u,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64,
            labels[job], size, workers, count, last - first,
            samples[(count - 1) / 2], samples[(count * 99u - 1) / 100]);
+    // Leave the high percentiles empty unless at least ten observations
+    // lie beyond them. Publication of 1 MiB objects has only 256 samples.
+    putchar(',');
+    if (count >= 10000)
+        printf("%" PRIu64, samples[(count * 999ull - 1) / 1000]);
+    putchar(',');
+    if (count >= 100000)
+        printf("%" PRIu64, samples[(count * 9999ull - 1) / 10000]);
+    putchar('\n');
     free(samples);
 }
 
@@ -223,6 +232,12 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < hot; i++) {
         held[i] = open(names[i], O_RDONLY);
         CHECK(held[i] >= 0);
+    }
+    // Diagnostic only. Extra descriptors keep the hot set off the idle
+    // lists so the same open/close stream avoids first/last transitions.
+    if (getenv("BENCH_PINNED") && size == 4096) {
+        labels[OPEN] = "open_pinned";
+        measure(OPEN, 131072);
     }
     measure(HELD, 1024 * MIB / size);
     for (unsigned i = 0; i < hot; i++)

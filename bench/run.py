@@ -46,7 +46,7 @@ def run(rounds, baseline=None, append=False):
         variants["baseline"] = baseline
     orders = list(itertools.permutations(variants))
     prefix = "append_bytes," if append else ""
-    print(prefix + "round,order,fs,job,bytes,workers,ops,elapsed_ns,p50_ns,p99_ns", flush=True)
+    print(prefix + "round,order,fs,job,bytes,workers,ops,elapsed_ns,p50_ns,p99_ns,p999_ns,p9999_ns", flush=True)
     for r in range(rounds):
         if append:
             tasks = [(1048576, 1, chunk) for chunk in (4096, 65536)]

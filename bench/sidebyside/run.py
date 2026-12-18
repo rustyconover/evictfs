@@ -28,6 +28,9 @@ CLIENTS = 4
 MNT = "/mnt/bench"
 here = os.path.dirname(os.path.abspath(__file__))
 config, out_dir = sys.argv[1:3]
+buffer_mode = os.environ.get("SBS_BUFFER", "")
+if buffer_mode not in ("", "fresh", "reuse"):
+    raise ValueError("SBS_BUFFER must be empty, fresh or reuse")
 os.makedirs(out_dir, exist_ok=True)
 duration = WARMUP + CYCLES * (RAMP + HOLD + GAP) + 10
 
@@ -81,7 +84,7 @@ sh("umount", MNT, check=False)
 os.makedirs(MNT, exist_ok=True)
 if config == "evictfs":
     sh("rmmod", "evictfs", check=False)
-    sh("insmod", os.path.expanduser("~debian/evictfs/evictfs.ko"))
+    sh("insmod", os.path.join(here, "../../evictfs.ko"))
     sh("mount", "-t", "evictfs", "-o", f"size={CACHE_MIB}M,max_files=65536", "none", MNT)
 else:
     sh("mount", "-t", "tmpfs", "-o",
@@ -203,9 +206,12 @@ if tracing:
     tw("events/enable", "0")
     if os.environ["SBS_TRACE"] == "oom" and config == "evictfs":
         tw("kprobe_events", "")
-sh("umount", MNT, check=False)
+sh("umount", MNT)
+if config == "evictfs":
+    sh("rmmod", "evictfs")
 
 # --- analysis ------------------------------------------------------------
+read_us = array.array("I")
 t_ms, lat_us, kinds = array.array("I"), array.array("I"), array.array("B")
 for i in range(CLIENTS):
     path = os.path.join(out_dir, f"client{i}.bin")
@@ -220,6 +226,8 @@ for i in range(CLIENTS):
         t_ms.extend(a)
         lat_us.extend(b)
         kinds.extend(c)
+        if buffer_mode:
+            read_us.fromfile(f, n)
 
 
 def phase_of(t):
@@ -256,16 +264,27 @@ for t, l, k in zip(t_ms, lat_us, kinds):
         d["fail"] += 1
     else:
         d["corrupt"] += 1
-summary = {"config": config, "phases": {}}
+summary = {"config": config, "buffer": buffer_mode or "read", "phases": {}}
 for name, d in phases.items():
     total = len(d["hits"]) + d["miss"] + d["fail"] + d["corrupt"]
     summary["phases"][name] = {
         "requests": total,
         "hit_ratio": round(len(d["hits"]) / total, 4) if total else None,
         "hit_p50_ms": pct(d["hits"], 0.5), "hit_p99_ms": pct(d["hits"], 0.99),
-        "hit_p999_ms": pct(d["hits"], 0.999), "hit_max_ms": pct(d["hits"], 1.0),
+        "hit_p999_ms": pct(d["hits"], 0.999), "hit_p9999_ms": pct(d["hits"], 0.9999),
+        "hits": len(d["hits"]), "hit_max_ms": pct(d["hits"], 1.0),
         "failed_fills": d["fail"], "corrupt_reads": d["corrupt"],
     }
+if buffer_mode:
+    # Include buffer allocation in the fresh case. Exclude verification,
+    # close, name lookup and the simulated origin delay in both cases.
+    for name in phases:
+        times = [v for t, k, v in zip(t_ms, kinds, read_us)
+                 if k == 0 and phase_of(t / 1e3) == name]
+        assert len(times) == len(phases[name]["hits"])
+        for suffix, p in (("p50", .5), ("p99", .99), ("p999", .999),
+                          ("p9999", .9999), ("max", 1.0)):
+            summary["phases"][name][f"read_{suffix}_ms"] = pct(times, p)
 hog_rows = []
 with open(os.path.join(out_dir, "hog.csv")) as f:
     next(f, None)
@@ -310,3 +329,5 @@ for name in ("client0.bin", "client1.bin", "client2.bin", "client3.bin", "hog"):
     except FileNotFoundError:
         pass
 print(json.dumps(summary))
+if summary["clients_alive"] != CLIENTS:
+    raise RuntimeError("cache client failed, discard this run")

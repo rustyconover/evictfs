@@ -63,7 +63,7 @@ setup)
             build-essential kmod python3 nfs-kernel-server "linux-headers-$(uname -r)"
     '
     ;;
-build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|apps|compat|diagnostic|kcsan|x86|dcache-control)
+build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|duplicate|profile|sidebyside|apps|compat|diagnostic|kcsan|x86|dcache-control)
     vm_running || vm_start
     # Keep build output and all privileged operations in the Linux guest.
     guest sh -ec 'mkdir -p "$HOME/evictfs"'
@@ -88,26 +88,32 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|
             fi
             python3 -u tests/compat.py
         '
+    elif [[ $1 == profile ]]; then
+        guest bash -ec 'cd "$HOME/evictfs"; gcc -O2 -Wall -Wextra -Werror -pthread bench/bench.c -o bench/runner
+            sudo python3 bench/profile.py'
+    elif [[ $1 == duplicate ]]; then
+        guest bash -ec 'cd "$HOME/evictfs"; sudo python3 bench/duplicate.py'
     elif [[ $1 == benchmark ]]; then
-        mkdir -p bench/results
+        results=${BENCH_RESULTS:-bench/results}
+        mkdir -p "$results"
         guest bash -ec 'cd "$HOME/evictfs"; gcc -O2 -Wall -Wextra -Werror -pthread bench/bench.c -o bench/runner
             args=("$1")
             if [[ -n "$2" ]]; then args+=(--baseline "$2"); fi
             sudo python3 bench/run.py "${args[@]}" >bench/raw.csv
             sudo python3 bench/run.py "${args[@]}" --append >bench/append.csv
             sudo python3 bench/pressure.py >bench/pressure.csv' -- "${BENCH_ROUNDS:-8}" "${BENCH_BASELINE:-}"
-        guest sh -ec 'cat "$HOME/evictfs/bench/raw.csv"' > bench/results/raw.csv
-        guest sh -ec 'cat "$HOME/evictfs/bench/pressure.csv"' > bench/results/pressure.csv
-        guest sh -ec 'cat "$HOME/evictfs/bench/append.csv"' > bench/results/append.csv
+        guest sh -ec 'cat "$HOME/evictfs/bench/raw.csv"' > "$results/raw.csv"
+        guest sh -ec 'cat "$HOME/evictfs/bench/pressure.csv"' > "$results/pressure.csv"
+        guest sh -ec 'cat "$HOME/evictfs/bench/append.csv"' > "$results/append.csv"
         python3 bench/report.py
-        cat bench/results/pressure.csv
+        cat "$results/pressure.csv"
     elif [[ $1 == sidebyside ]]; then
         # SBS_CONFIG: evictfs, tmpfs-psi or tmpfs-static. SBS_QUICK=1 shortens the run.
         out="bench/results/sidebyside/$vm"
         mkdir -p "$out"
         guest bash -ec 'cd "$HOME/evictfs"; sudo rm -rf "/var/tmp/sbs/$1"
-            sudo env SBS_QUICK="$2" SBS_TRACE="$3" SBS_SLOW_MS="$4" python3 bench/sidebyside/run.py "$1" "/var/tmp/sbs/$1" >&2
-            sudo tar -C /var/tmp/sbs -cf - "$1"' -- "${SBS_CONFIG:?}" "${SBS_QUICK:-}" "${SBS_TRACE:-}" "${SBS_SLOW_MS:-}" | tar -C "$out" -xf -
+            sudo env SBS_QUICK="$2" SBS_TRACE="$3" SBS_SLOW_MS="$4" SBS_BUFFER="$5" python3 bench/sidebyside/run.py "$1" "/var/tmp/sbs/$1" >&2
+            sudo tar -C /var/tmp/sbs -cf - "$1"' -- "${SBS_CONFIG:?}" "${SBS_QUICK:-}" "${SBS_TRACE:-}" "${SBS_SLOW_MS:-}" "${SBS_BUFFER:-}" | tar -C "$out" -xf -
     elif [[ $1 == soak ]]; then
         guest bash -ec 'cd "$HOME/evictfs"; sudo bash tests/run.sh soak "$1"' -- "${SOAK_SECONDS:-300}"
     elif [[ $1 != build ]]; then
@@ -117,5 +123,5 @@ build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|
 stop)
     vm_stop
     ;;
-*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|sidebyside|apps|compat|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
+*) echo 'usage: scripts/vm setup|stop|build|test|pressure|stress|saturation|soak|edges|neighbors|benchmark|duplicate|profile|sidebyside|apps|compat|diagnostic|kcsan|x86|dcache-control' >&2; exit 2 ;;
 esac
