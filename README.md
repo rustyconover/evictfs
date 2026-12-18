@@ -41,6 +41,10 @@ without waiting for missing pages to come back from disk.
 Readers see the name only after publication. Both methods publish the
 complete file atomically and make its contents immutable.
 
+**[Refreshing a key](WRITES.md#replacing-a-cache-entry).** Rename a new
+version over the old one without unlinking it first. Existing readers keep
+their version. New opens see the replacement until it too is replaced or evicted.
+
 **Reads.** Use `read()`, `mmap()` or `sendfile()`. A name can disappear
 between `readdir()` and `open()`. Once open, the file stays pinned until the
 last descriptor and mapping are gone.

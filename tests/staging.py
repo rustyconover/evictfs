@@ -1,12 +1,10 @@
 """Exercise the optional named-file protocol on a four-page staging mount."""
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import errno
 import mmap
 import os
 import signal
 import sys
-import threading
 
 from common import build, expect, libc, publish, reclaim, stats
 
@@ -101,33 +99,6 @@ assert not os.listdir()
 reclaim()
 capacity(4, 8)
 print("PASS abandoned stage cannot be published by another process and is reclaimed")
-
-# Replacement with no eviction must never present a gap or mixed object.
-stage("swap.tmp", bytes(page))
-os.replace("swap.tmp", "key")
-gate = threading.Barrier(3, timeout=10)
-
-
-def read_versions():
-    gate.wait()
-    for _ in range(500):
-        with open("key", "rb") as reader:
-            data = reader.read()
-            assert len(data) == page and data == data[:1] * page
-        assert os.listdir() == ["key"]
-
-
-with ThreadPoolExecutor(max_workers=2) as pool:
-    readers = [pool.submit(read_versions) for _ in range(2)]
-    gate.wait()
-    for n in range(200):
-        stage("swap.tmp", bytes([n]) * page)
-        os.replace("swap.tmp", "key")
-    for reader in readers:
-        reader.result()
-reclaim()
-capacity(4, 8)
-print("PASS 200 atomic replacements and 1,000 concurrent reads and listings")
 
 # Publish across unrelated parents and replace while a reader owns the old file.
 os.makedirs("incoming/worker")

@@ -102,8 +102,8 @@ even after a seek. Independent descriptors that refer to the same builder
 serialize their writes through the inode lock. A logical record spanning
 multiple system calls can still interleave with another writer.
 
-Use `linkat(fd, "", dirfd, name, AT_EMPTY_PATH)` as the only publication
-step. Call it only after the source transfer has completed successfully,
+For a new key, use `linkat(fd, "", dirfd, name, AT_EMPTY_PATH)`. It returns
+`EEXIST` if the key already exists. Call it only after the transfer succeeds,
 the payload has been checked and any writable mappings have been removed.
 If a worker exits without reporting the outcome, look up the name first.
 It may have finished publication just before exiting.
@@ -112,6 +112,33 @@ If a supervisor keeps a descriptor, it can still publish an incomplete
 object after the worker dies. Require explicit success from every writer
 before publishing. A pre-sized file can have the expected length with half
 the payload missing, and `fsync()` can succeed on that file.
+
+## Replacing a cache entry
+
+Build each refresh in a separate file. Use `rename()` to switch the key
+atomically, even when refreshing the same key continuously. Readers and
+mappings already using a previous version keep its bytes. A reader racing
+the rename can get either complete version. The last successful rename wins.
+
+- **Default mount.** Write and validate an `O_TMPFILE`. Use `linkat()` to
+  give it a unique name in a worker's private directory on the same mount.
+  This seals the file and makes the intermediate name visible. Keep its
+  descriptor open to prevent eviction until you rename it over the key.
+  If the rename fails, retry while the descriptor is open or close it and
+  let eviction remove the intermediate file.
+- **Staging mount.** Create a unique name matching `staging_suffix`, write
+  and validate the data, then rename it over the key. The intermediate name
+  stays hidden from listings. Only the creator may publish it. Unlink the
+  stage if abandoning the refresh.
+
+Neither path needs to unlink the current key. A failed rename leaves the
+destination unchanged. Idle files remain eligible for independent eviction,
+including when a new fill needs space. If the old version must survive a
+failed fill, open it before allocating the new one and hold it through the
+rename. Budget pages and file slots for all pinned versions plus the new one.
+Releasing the last reference to a superseded version returns its reservation.
+
+See [the replacement tests](tests/replace.py) for both sequences.
 
 ## Failures and publication
 

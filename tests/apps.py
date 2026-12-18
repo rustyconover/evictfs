@@ -17,7 +17,9 @@ os.chdir(mount)
 payload = b"1,hello\n" * 131072
 
 
-def body(path):
+def body(path, version=0):
+    if version:
+        return bytes([version]) * len(payload)
     if path.startswith("/roll/"):
         return bytes([int(path.split("/")[-1])]) * len(payload)
     return payload
@@ -34,7 +36,7 @@ class Origin(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "max-age=3600")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
-        self.send_header("ETag", '"fixture-v1"')
+        self.send_header("ETag", f'"fixture-v{self.server.version}"')
         if requested:
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
         self.end_headers()
@@ -43,7 +45,7 @@ class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
         start, end = self.do_HEAD()
         self.server.requests.append((start, end))
-        self.wfile.write(body(self.path)[start:end + 1])
+        self.wfile.write(body(self.path, self.server.version)[start:end + 1])
 
     def log_message(self, *args):
         pass
@@ -124,6 +126,7 @@ def nginx(server, levels):
                     location / {{
                         proxy_pass http://127.0.0.1:{server.server_port};
                         proxy_cache demo;
+                        proxy_cache_bypass $http_x_refresh;
                         add_header X-Cache $upstream_cache_status;
                     }}
                 }}
@@ -140,10 +143,12 @@ def nginx(server, levels):
                     time.sleep(0.02)
 
             def fetch(path, expected):
+                headers = {"X-Refresh": "1"} if expected == "BYPASS" else {}
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                conn.request("GET", path)
+                conn.request("GET", path, headers=headers)
                 response = conn.getresponse()
-                assert response.status == 200 and response.read() == body(path)
+                assert response.status == 200
+                assert response.read() == body(path, server.version)
                 assert response.getheader("X-Cache") == expected, response.getheaders()
                 conn.close()
 
@@ -163,6 +168,26 @@ def nginx(server, levels):
             assert stats()["evictions"] == previous_evictions + 1
             print(f"PASS NGINX {levels or 'flat'} MISS, HIT, eviction, MISS, HIT with two origin GETs")
 
+            # Refresh the same URL while a reader holds the original file.
+            # The 4 MiB mount fits the pinned, current and incoming versions.
+            before = stats()
+            with cached.open("rb") as old:
+                original = old.read()
+                assert original.endswith(payload)
+                for version in range(1, 9):
+                    server.version = version
+                    fetch("/item", "BYPASS")
+                    fetch("/item", "HIT")
+                old.seek(0)
+                assert old.read() == original
+            server.version = 0
+            after = stats()
+            assert len(server.requests) == 10
+            assert after["replacements"] == before["replacements"] + 8, after
+            assert after["evictions"] == before["evictions"], after
+            assert after["files"] == 1, after
+            print(f"PASS NGINX {levels or 'flat'} 8 same-key refreshes with a pinned reader")
+
             # Each response plus NGINX metadata uses just over 1 MiB. Drive
             # the 4 MiB mount through repeated turnovers without drop_caches.
             before = stats()
@@ -170,7 +195,7 @@ def nginx(server, levels):
                 fetch(f"/roll/{key}", "MISS")
                 fetch(f"/roll/{key}", "HIT")
             after = stats()
-            assert len(server.requests) == 35
+            assert len(server.requests) == 43
             assert after["quota_failures"] == before["quota_failures"]
             assert after["quota_evictions"] >= before["quota_evictions"] + 31
             assert after["files"] == 3, after
@@ -182,6 +207,7 @@ def nginx(server, levels):
 
 with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
     server.requests = []
+    server.version = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

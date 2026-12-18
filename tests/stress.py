@@ -16,6 +16,10 @@ assert seconds > 0
 start = threading.Barrier(8, timeout=30)
 stop = threading.Event()
 keys = [str(k) for k in range(32)]
+# Keep the name-stability checks on half the keys. The other half can
+# change while an old descriptor or mapping still holds the prior inode.
+refresh = set(keys[::2])
+incoming = ["next-0", "next-1"]
 size = 16384
 blocks = os.statvfs(".").f_blocks
 
@@ -36,10 +40,14 @@ def writer(worker):
                     writable[:] = data
             else:
                 assert os.write(fd, data) == size
-            try:
-                publish(fd, name)
-            except FileExistsError:
-                continue
+            if name in refresh:
+                publish(fd, incoming[worker])
+                os.replace(incoming[worker], name)
+            else:
+                try:
+                    publish(fd, name)
+                except FileExistsError:
+                    continue
             published += 1
             assert os.pread(fd, size, 0) == data
         except OSError as exc:
@@ -73,13 +81,18 @@ def reader(worker):
             assert len(data) == size and data[0] == int(name)
             assert data[:16] * (size // 16) == data
             if rng.randrange(4):
-                assert os.stat(name).st_ino == ino
+                if name in refresh:
+                    assert os.pread(fd, size, 0) == data
+                else:
+                    assert os.stat(name).st_ino == ino
             else:
                 with mmap.mmap(fd, 0, prot=mmap.PROT_READ, trackfd=False) as view:
                     os.close(fd)
                     fd = None
                     time.sleep(0.0005)
-                    assert view[:] == data and os.stat(name).st_ino == ino
+                    assert view[:] == data
+                    if name not in refresh:
+                        assert os.stat(name).st_ino == ino
         finally:
             if fd is not None:
                 os.close(fd)
@@ -89,11 +102,11 @@ def reader(worker):
 def monitor():
     start.wait()
     while not stop.is_set():
-        assert set(os.listdir()) <= set(keys)
+        assert set(os.listdir()) <= set(keys + incoming)
         st = stats()
         assert st["bytes"] == size * st["files"]
         assert st["pinned_bytes"] == size * st["pinned_files"]
-        assert st["files"] <= len(keys)
+        assert st["files"] <= len(keys) + len(incoming)
         if blocks:
             assert st["bytes"] <= 256 * 1024 and os.statvfs(".").f_bfree <= blocks
         stop.wait(0.002)
@@ -132,7 +145,8 @@ if blocks:
     assert fs.f_bfree == fs.f_blocks
 hits, misses = map(sum, zip(*(r.result() for r in readers)))
 assert st["files"] == st["bytes"] == 0, st
-assert st["evictions"] == published > 0, (st, published)
-assert st["evicted_bytes"] == published * size
+assert st["evictions"] > 0 and st["replacements"] > 0, st
+assert st["evictions"] + st["replacements"] == published, (st, published)
+assert st["evicted_bytes"] == st["evictions"] * size
 assert st["hits"] == hits > 0 and st["misses"] == misses > 0, (st, hits, misses)
 print(f"PASS {seconds}s concurrent publication, open, mmap, readdir and reclaim", st)

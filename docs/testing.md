@@ -48,10 +48,17 @@ publication against writable mappings and pwrite. For two fully faulted
 in `/proc/self/smaps`. This checks sharing between mappings. It cannot rule
 out unrelated kernel allocations.
 
+[Replacement tests](../tests/replace.py) exercise both mount types. Four
+mappings keep four versions of one key alive on a four-page mount. A fifth
+fill fails, then succeeds after a mapping closes. A separate loop checks
+that readers see complete versions across 200 replacements.
+
 The stress workload runs two publishers and four readers over the same 32
-names. A monitor checks directory listings and counters while another thread
-requests reclaim. Readers check the payload and inode identity across open and
-mmap. At the end, userspace operation counts must match filesystem statistics.
+names. Half the keys allow continuous replacement, while the others use
+create-only publication. A monitor checks directory listings and counters
+while another thread requests reclaim. Readers verify the bytes across
+open and mmap and check inode identity for create-only keys. At the end,
+userspace operation counts must match filesystem statistics.
 A second mount cycles independently, then races cross-directory publication
 and reads against moving a subtree, removing empty directories and reclaim.
 The suite finishes with repeated module reloads. `make saturation` runs the
@@ -71,7 +78,10 @@ mapping and reads its sibling's files. The test fails on any memory.max,
 OOM or quota event, checks every publication against evictions, and
 verifies all reservations return after the cgroups are removed.
 The NGINX test cycles distinct responses through a 4 MiB mount in flat and
-hashed layouts and checks the bytes and origin request count.
+hashed layouts and checks the bytes and origin request count. It also uses
+`proxy_cache_bypass` to refresh a single URL eight times while a reader
+keeps the first version open. Each refresh must produce a hit for the
+updated response on the next request.
 
 The diagnostic target downloads Debian Linux 6.12 sources in the guest and
 builds a minimal ARM64 kernel with generic KASAN, lockdep and DEBUG_VM. It

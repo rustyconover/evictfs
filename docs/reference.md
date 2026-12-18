@@ -10,11 +10,11 @@ with `rmdir` or move a subtree with `rename`. All directories share the
 mount's file LRU and limits. The shrinker skips busy parents and only
 removes individual idle files.
 
-The default mount publishes unnamed builders with `linkat`. Use
-`staging_suffix` for applications that write a named temporary file and
-publish it with `rename`. Source and destination can be in different
-directories of the same mount. Existing readers keep the old bytes across
-replacement. See [writing objects and configuring cache clients](../WRITES.md).
+On default mounts, `linkat` publishes an unnamed builder under a new name.
+A published file can then be renamed over another key. On mounts with
+`staging_suffix`, only the creating process can rename a file and the source
+must be a private stage. Both paths support cross-directory replacement on
+the same mount. See [replacing a cache entry](../WRITES.md#replacing-a-cache-entry).
 
 ## Capacity limits
 
@@ -126,6 +126,9 @@ Each evictfs mount reports a separate snapshot.
 - `dirs` counts live non-root directory inodes against the directory quota.
 - `scans` counts shrinker passes. `evictions` and `evicted_bytes` count
   published files removed by either memory pressure or capacity reclaim.
+- `replacements` counts file renames over an existing key. These do not
+  increment `evictions`. Superseded versions disappear from `files` and
+  `bytes` immediately but can still consume quota until their last release.
 - `quota_evictions` is the subset removed to make room for a reservation.
   `quota_failures` counts file and page reservations that returned ENOSPC.
   `reaped` counts abandoned stages removed by any cleanup path.
@@ -151,10 +154,10 @@ Each evictfs mount reports a separate snapshot.
 ## Scope and open questions
 
 This is a cache for trusted VM experiments. Published files cannot be
-rewritten in place or moved individually. There are no symbolic links,
-additional hard links or per-cgroup quotas. Only staging mounts allow
-explicit file removal and replacement. Without limits, writers can exhaust
-RAM. Filesystem freeze is unsupported. Limits and the staging suffix are
+rewritten in place. There are no symbolic links, additional hard links
+or per-cgroup quotas. Only staging mounts allow explicit `unlink()`.
+Without limits, writers can exhaust RAM. Filesystem freeze is unsupported.
+Limits and the staging suffix are
 fixed at mount time. Remounting with a different value fails with EINVAL.
 `/proc/mounts` shows the current values.
 

@@ -89,6 +89,17 @@ for free in freers:
         if root:
             reclaim()
 
+# Exercise same-directory replacement under the caller's real permissions.
+link_empty("current", b"first")
+with open("current", "rb") as old:
+    if staging:
+        rename_stage("current", b"second")
+    else:
+        link_proc("next", b"second")
+        os.replace("next", "current")
+    check("current", b"second")
+    assert old.read() == b"first"
+
 listed = os.listdir(".")
 assert all(not n.endswith(".tmp") for n in listed), listed
 who = "root" if root else "unprivileged"

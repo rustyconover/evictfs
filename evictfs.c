@@ -22,7 +22,7 @@
 /* All byte counters are logical file lengths, including sparse holes. */
 struct cache_stats {
 	u64 files, bytes, idle_bytes;
-	u64 hits, misses, scans, evictions, evicted_bytes;
+	u64 hits, misses, scans, evictions, evicted_bytes, replacements;
 	u64 quota_evictions, quota_failures, reaped, oom_evictions, second_chances;
 };
 
@@ -91,14 +91,18 @@ static int cache_open(struct inode *inode, struct file *file)
 	int ret = 0;
 
 	spin_lock(&c->lock);
-	/* A lookup racing rename can have pinned the previous version. */
 	if (obj->creator && !(file->f_mode & FMODE_CREATED))
 		ret = -ENOENT;
 	else if (obj->state != BUILDING && (file->f_mode & FMODE_WRITE))
 		ret = -EPERM;
 	else {
-		if (obj->state == PUBLISHED) {
+		/*
+		 * Lookup can pin the old version before rename removes its
+		 * name. That open is still a hit, but it has no LRU entry.
+		 */
+		if (obj->state != BUILDING && !obj->creator)
 			c->stats.hits++;
+		if (obj->state == PUBLISHED) {
 			obj->referenced = true;
 			if (!obj->opens)
 				cache_activate(c, obj);
@@ -1006,27 +1010,41 @@ static int cache_rename(struct mnt_idmap *idmap, struct inode *dir,
 	 */
 	if (d_is_dir(src))
 		return simple_rename(idmap, dir, src, new_dir, dst, flags);
+	/*
+	 * Default mounts only have sealed names from linkat. A staging
+	 * mount still requires the creator to rename a private stage.
+	 */
 	creator = obj->creator;
-	if (creator != task_tgid(current) ||
-	    cache_temporary(c, dst->d_name.name, dst->d_name.len))
-		return -EPERM;
-	ret = cache_seal(inode);
-	if (ret)
-		return ret;
+	if (c->suffix[0]) {
+		if (creator != task_tgid(current) ||
+		    cache_temporary(c, dst->d_name.name, dst->d_name.len))
+			return -EPERM;
+		ret = cache_seal(inode);
+		if (ret)
+			return ret;
+	}
 	ret = simple_rename(idmap, dir, src, new_dir, dst, flags);
 	if (ret) {
-		mapping_allow_writable(inode->i_mapping);
+		if (creator)
+			mapping_allow_writable(inode->i_mapping);
 		return ret;
 	}
-	/* d_move after this callback preserves the source dentry. */
+	/*
+	 * d_move preserves the source dentry. A sealed source already
+	 * owns its namespace pin, accounting and (if idle) LRU position.
+	 */
 	spin_lock(&c->lock);
-	if (victim)
+	if (victim) {
 		cache_forget(c, victim->i_private);
-	list_del_init(&obj->idle);
-	list_lru_del_obj(&c->pressure, &obj->pressure);
-	c->staged--;
-	obj->creator = NULL;
-	cache_publish(c, inode, src);
+		c->stats.replacements++;
+	}
+	if (creator) {
+		list_del_init(&obj->idle);
+		list_lru_del_obj(&c->pressure, &obj->pressure);
+		c->staged--;
+		obj->creator = NULL;
+		cache_publish(c, inode, src);
+	}
 	spin_unlock(&c->lock);
 	put_pid(creator);
 	return 0;
@@ -1433,6 +1451,7 @@ static int cache_show_stats(struct seq_file *seq, struct dentry *root)
 	seq_printf(seq, " dirs=%llu quota_evictions=%llu quota_failures=%llu reaped=%llu"
 		   " oom_evictions=%llu second_chances=%llu", dirs, st.quota_evictions,
 		   st.quota_failures, st.reaped, st.oom_evictions, st.second_chances);
+	seq_printf(seq, " replacements=%llu", st.replacements);
 	return 0;
 }
 

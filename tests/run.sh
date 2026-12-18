@@ -120,6 +120,7 @@ else
     python3 -u tests/limits.py "$aux"
     python3 -u tests/directories.py "$aux"
     python3 -u tests/capacity.py "$aux"
+    python3 -u tests/replace.py "$aux"
     umount "$aux"
     mount -t evictfs -o nodev,nosuid,noexec,max_files=64 none "$aux"
     python3 -u tests/scan.py "$aux"
@@ -127,6 +128,7 @@ else
     mount -t evictfs -o "nodev,nosuid,noexec,size=$((4 * $(getconf PAGESIZE) / 1024))K,max_files=8,staging_suffix=.tmp" none "$aux"
     python3 -u tests/staging.py "$aux"
     python3 -u tests/capacity.py "$aux" staging
+    python3 -u tests/replace.py "$aux" staging
     umount "$aux"
     if [[ $mode == pressure ]]; then
         mount -t evictfs -o nodev,nosuid,noexec,size=24M,max_files=32 none "$aux"
